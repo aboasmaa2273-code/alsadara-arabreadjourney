@@ -1,0 +1,6 @@
+{
+  "name": "رحلتي في تحدي القراءة العربي – تحدي أبطال الصدارة",
+  "description": "منصة تعليمية تفاعلية متكاملة لتدريب الطلبة على مهارات القراءة والفهم والتحليل والتلخيص ضمن تحدي القراءة العربي بمدرسة الصدارة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

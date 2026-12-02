@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --font-display: 'Cairo', 'Tajawal', 'Segoe UI', 'Tahoma', 'Geeza Pro', 'Arial', system-ui, -apple-system, sans-serif;
+  --font-body: 'IBM Plex Sans Arabic', 'Cairo', 'Segoe UI', 'Tahoma', 'Geeza Pro', 'Arial', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  --brand-primary: #0F5132;
+  --brand-accent: #B45309;
+}
+
+body {
+  font-family: var(--font-body);
+  font-feature-settings: "kern" 1;
+  background-color: #F6F4EC;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.bg-reading-canvas {
+  background-color: #F6F4EC;
+  background-image:
+    radial-gradient(circle at 8% 12%, rgba(15, 81, 50, 0.08), transparent 34%),
+    radial-gradient(circle at 92% 18%, rgba(217, 119, 6, 0.09), transparent 32%),
+    radial-gradient(circle at 50% 88%, rgba(17, 94, 89, 0.06), transparent 40%),
+    radial-gradient(rgba(15, 81, 50, 0.055) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 26px 26px;
+}
+
+.bg-hero-emerald {
+  background-color: #072E20;
+  background-image:
+    radial-gradient(circle at 16% 24%, rgba(251, 191, 36, 0.18), transparent 44%),
+    radial-gradient(circle at 86% 80%, rgba(16, 185, 129, 0.2), transparent 48%),
+    linear-gradient(135deg, #06281C 0%, #0F5132 54%, #115E59 100%);
+}
+
+@media print {
+  @page {
+    size: auto;
+    margin: 12mm;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-cert-overlay {
+    position: static !important;
+    inset: auto !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+  body,
+  .bg-reading-canvas {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #0f172a !important;
+  }
+}
