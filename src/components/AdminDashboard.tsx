@@ -32,6 +32,7 @@ import {
   Save,
   Share2,
   Shield,
+  Sparkles,
   Trash2,
   Unlink,
   Upload,
@@ -232,11 +233,19 @@ export function AdminDashboard({ onRefreshPublic, onOpenStudentPreview }: AdminD
   const [storySkillsText, setStorySkillsText] = useState('');
   const [pdfUploading, setPdfUploading] = useState(false);
 
-  // Question editor
+  // Question editor & bulk tools
   const [questionStoryId, setQuestionStoryId] = useState<number | null>(null);
   const [storyQuestions, setStoryQuestions] = useState<Question[]>([]);
   const [editingQuestion, setEditingQuestion] = useState<Partial<Question> | null>(null);
   const [questionOptionsText, setQuestionOptionsText] = useState('');
+  const [showAutoFillQuestionsPanel, setShowAutoFillQuestionsPanel] = useState(false);
+  const [autoFillScope, setAutoFillScope] = useState<'all' | 'hemam' | 'grade' | 'passport'>('all');
+  const [autoFillMode, setAutoFillMode] = useState<'empty_only' | 'replace_all'>('empty_only');
+  const [autoFillingQuestions, setAutoFillingQuestions] = useState(false);
+  const [showBulkQuestionImport, setShowBulkQuestionImport] = useState(false);
+  const [bulkQuestionsText, setBulkQuestionsText] = useState('');
+  const [bulkQuestionsReplace, setBulkQuestionsReplace] = useState(false);
+  const [importingBulkQuestions, setImportingBulkQuestions] = useState(false);
 
   // Student & Teacher forms
   const [newSectionInput, setNewSectionInput] = useState('');
@@ -1203,6 +1212,250 @@ export function AdminDashboard({ onRefreshPublic, onOpenStudentPreview }: AdminD
     await openQuestionsManager(questionStoryId);
     await loadOverview(true);
     flash('تم حفظ السؤال.');
+  };
+
+  const parseCsvLine = (line: string, delimiter: string): string[] => {
+    const out: string[] = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          cur += '"';
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === delimiter && !inQuotes) {
+        out.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    out.push(cur.trim());
+    return out;
+  };
+
+  const parseBulkQuestionRows = (rawText: string) => {
+    const cleanText = rawText.replace(/^\uFEFF/, '');
+    const lines = cleanText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const parsedRows: Array<{
+      storyId?: number;
+      gradeName?: string;
+      passportTitle?: string;
+      slotNumber?: number;
+      storyTitle?: string;
+      prompt: string;
+      questionType?: string;
+      options?: string[];
+      correctAnswer?: string;
+      modelAnswer?: string;
+      feedbackExplanation?: string;
+      skillTag?: string;
+    }> = [];
+
+    for (const line of lines) {
+      const delimiter = line.includes('\t') ? '\t' : line.includes(',') ? ',' : line.includes(';') ? ';' : '|';
+      const cols = parseCsvLine(line, delimiter);
+      if (cols.length < 2) continue;
+
+      const joinedHeader = cols.slice(0, 6).join(' ');
+      if (/معرف|story_id/i.test(joinedHeader) && /السؤال|prompt/i.test(joinedHeader)) {
+        continue;
+      }
+
+      // Full 11-column template:
+      // 0: storyId, 1: gradeName, 2: passportTitle, 3: slotNumber, 4: storyTitle,
+      // 5: prompt, 6: questionType, 7: options (separated by | or ;), 8: correctAnswer,
+      // 9: modelAnswer/feedback, 10: skillTag
+      if (cols.length >= 6) {
+        const rawId = Number(normalizeArabicDigits(cols[0] || ''));
+        const storyId = Number.isInteger(rawId) && rawId > 0 ? rawId : undefined;
+        const gradeName = cols[1] || '';
+        const passportTitle = cols[2] || '';
+        const rawSlot = Number(normalizeArabicDigits(cols[3] || ''));
+        const slotNumber = Number.isInteger(rawSlot) && rawSlot > 0 ? rawSlot : undefined;
+        const storyTitle = cols[4] || '';
+        const prompt = (cols[5] || '').trim();
+        if (prompt.length < 3) continue;
+
+        const questionType = (cols[6] || '').trim() || undefined;
+        const optionsRaw = (cols[7] || '').trim();
+        const options = optionsRaw
+          ? optionsRaw
+              .split(/\s*\|\s*|\s*;\s*|\s*؛\s*/)
+              .map((o) => o.trim())
+              .filter(Boolean)
+          : [];
+        const correctAnswer = (cols[8] || '').trim();
+        const modelOrFeedback = (cols[9] || '').trim();
+        const skillTag = (cols[10] || '').trim() || undefined;
+
+        parsedRows.push({
+          storyId,
+          gradeName,
+          passportTitle,
+          slotNumber,
+          storyTitle,
+          prompt,
+          questionType,
+          options,
+          correctAnswer,
+          modelAnswer: modelOrFeedback,
+          feedbackExplanation: modelOrFeedback,
+          skillTag,
+        });
+      }
+    }
+
+    return parsedRows;
+  };
+
+  const handleDownloadQuestionTemplate = (onlyEmptyStories: boolean) => {
+    const targetStories = stories
+      .filter((st) => (!onlyEmptyStories ? true : (st.question_count ?? 0) === 0))
+      .sort((a, b) => a.grade_id - b.grade_id || a.passport_id - b.passport_id || a.slot_number - b.slot_number);
+
+    const escapeCsv = (val: string | number) => {
+      const s = String(val ?? '');
+      if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    };
+
+    const headers = [
+      'معرف_القصة',
+      'الصف_أو_المسار',
+      'الجواز',
+      'رقم_الموقع',
+      'عنوان_القصة',
+      'نص_السؤال',
+      'نوع_السؤال',
+      'الخيارات_مفصولة_بـ_|',
+      'الإجابة_الصحيحة',
+      'الإجابة_النموذجية_أو_التفسير',
+      'المهارة',
+    ];
+
+    const lines = [headers.map(escapeCsv).join(',')];
+    for (const st of targetStories) {
+      const pObj = passports.find((p) => p.id === st.passport_id);
+      const gObj = grades.find((g) => g.id === st.grade_id);
+      const trackOrGrade = pObj?.track === 'hemam' ? 'الدعم وأصحاب الهمم' : gObj?.name || '';
+      lines.push(
+        [
+          st.id,
+          trackOrGrade,
+          pObj?.title || '',
+          st.slot_number,
+          st.title,
+          '',
+          'اختيار من متعدد',
+          '',
+          '',
+          '',
+          'الفهم القرائي',
+        ]
+          .map(escapeCsv)
+          .join(',')
+      );
+    }
+
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = onlyEmptyStories ? 'قالب-أسئلة-القصص-الفارغة.csv' : 'قالب-أسئلة-جميع-القصص.csv';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRunAutoFillQuestions = async (
+    scope: 'all' | 'hemam' | 'grade' | 'passport' | 'story',
+    mode: 'empty_only' | 'replace_all',
+    overrideStoryId?: number
+  ) => {
+    setAutoFillingQuestions(true);
+    setError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        storiesUpdated: number;
+        questionsCreated: number;
+        skippedStories: number;
+      }>('/api/admin/questions/auto-fill', {
+        method: 'POST',
+        body: JSON.stringify({
+          scope,
+          mode,
+          gradeId: storyFilterGrade || grades[0]?.id || 0,
+          passportId: storyFilterPassport || 0,
+          storyId: overrideStoryId || questionStoryId || 0,
+        }),
+      });
+      await loadOverview(true);
+      if (scope === 'story' && (overrideStoryId || questionStoryId)) {
+        await openQuestionsManager(overrideStoryId || questionStoryId!);
+      }
+      setShowAutoFillQuestionsPanel(false);
+      if (res.storiesUpdated === 0) {
+        flash('جميع القصص في النطاق المحدد تحتوي بالفعل على أسئلة.');
+      } else {
+        flash(
+          `تمت تعبئة ${res.questionsCreated} سؤالًا تلقائيًا عبر ${res.storiesUpdated} قصة بنجاح!`
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تنفيذ التعبئة التلقائية للأسئلة.');
+    } finally {
+      setAutoFillingQuestions(false);
+    }
+  };
+
+  const handleImportBulkQuestions = async (e: FormEvent) => {
+    e.preventDefault();
+    const rows = parseBulkQuestionRows(bulkQuestionsText);
+    if (rows.length === 0) {
+      setError('لم يتم العثور على أسئلة صالحة؛ يرجى التأكد من تنسيق القالب ووجود نص السؤال.');
+      return;
+    }
+    setImportingBulkQuestions(true);
+    setError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        importedCount: number;
+        affectedStories: number;
+        skippedRows: number;
+      }>('/api/admin/questions/import', {
+        method: 'POST',
+        body: JSON.stringify({
+          rows,
+          replaceExisting: bulkQuestionsReplace,
+        }),
+      });
+      setBulkQuestionsText('');
+      setShowBulkQuestionImport(false);
+      await loadOverview(true);
+      flash(
+        `تم استيراد ${res.importedCount} سؤالًا بنجاح وتوزيعها على ${res.affectedStories} قصة${
+          res.skippedRows > 0 ? ` (تم تخطي ${res.skippedRows} صف غير مطابق)` : ''
+        }.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر استيراد الأسئلة.');
+    } finally {
+      setImportingBulkQuestions(false);
+    }
   };
 
   const normalizeArabicDigits = (s: string) =>
@@ -2958,11 +3211,47 @@ export function AdminDashboard({ onRefreshPublic, onOpenStudentPreview }: AdminD
                   ركن الدعم الأكاديمي وأصحاب الهمم
                 </button>
               </div>
-              <p className="text-xs text-slate-500">
-                {activePortalPassport
-                  ? `أنت الآن داخل بوابة ${getPassportBadgeDisplay(activePortalPassport)} (${activePortalPassport.title}) — يمكنك إضافة القصص أو تعديل اسم الجواز والشارة الصغيرة أو نسخه ونقله.`
-                  : `اختر بوابة الجواز للدخول وإضافة القصص، أو رتب الجوازات داخل الصف، أو انسخها دفعة واحدة / جواز جواز لصفوف أخرى.`}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-500">
+                  {activePortalPassport
+                    ? `أنت الآن داخل بوابة ${getPassportBadgeDisplay(activePortalPassport)} (${activePortalPassport.title}) — يمكنك إضافة القصص أو تعديل اسم الجواز والشارة الصغيرة أو نسخه ونقله.`
+                    : `اختر بوابة الجواز للدخول وإضافة القصص، أو رتب الجوازات داخل الصف، أو انسخها دفعة واحدة / جواز جواز لصفوف أخرى.`}
+                </p>
+                {(() => {
+                  const emptyStoriesTotal = stories.filter((st) => (st.question_count ?? 0) === 0).length;
+                  return (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {emptyStoriesTotal > 0 && (
+                        <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] font-bold">
+                          قصص بدون أسئلة: <span className="font-mono-num">{emptyStoriesTotal}</span>
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAutoFillQuestionsPanel((v) => !v);
+                          setShowBulkQuestionImport(false);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-xl cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>تعبئة الأسئلة التلقائية</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowBulkQuestionImport((v) => !v);
+                          setShowAutoFillQuestionsPanel(false);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-sky-800 hover:bg-sky-900 text-white rounded-xl cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        <span>استيراد أسئلة جماعي (Excel / CSV)</span>
+                      </button>
+                    </div>
+                  );
+                })()}
+              </div>
             </div>
 
             {!activePortalPassport ? (
@@ -3053,6 +3342,182 @@ export function AdminDashboard({ onRefreshPublic, onOpenStudentPreview }: AdminD
               </div>
             )}
           </div>
+
+          {showAutoFillQuestionsPanel && (
+            <div className="bg-amber-50/80 border border-amber-300 rounded-2xl p-5 space-y-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 pb-3">
+                <div>
+                  <h3 className="font-display font-bold text-base text-slate-950 flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-amber-700" />
+                    <span>تعبئة الأسئلة القرائية التلقائية لجميع القصص بضغطة زر</span>
+                  </h3>
+                  <p className="text-slate-700 mt-0.5">
+                    يضيف تلقائيًا ٥ أسئلة قرائية تربوية متدرجة لكل قصة (تراعي المرحلة الدراسية أو مسار الدعم وأصحاب الهمم، وتستخدم مفردات القصة تلقائيًا إن وُجدت)، ومناسبة للقصص النصية والـ PDF والروابط التفاعلية.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAutoFillQuestionsPanel(false)}
+                  className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-700 font-semibold cursor-pointer"
+                >
+                  إغلاق
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-bold text-slate-800 mb-1.5">النطاق المطلوب تعبئته</label>
+                  <select
+                    value={autoFillScope}
+                    onChange={(e) =>
+                      setAutoFillScope(e.target.value as 'all' | 'hemam' | 'grade' | 'passport')
+                    }
+                    className="w-full px-3 py-2 border border-amber-300 rounded-xl bg-white font-semibold text-slate-900"
+                  >
+                    <option value="all">
+                      جميع القصص في المنصة — كل الصفوف والمسارات (
+                      {stories.filter((s) => (s.question_count ?? 0) === 0).length} قصة بلا أسئلة)
+                    </option>
+                    <option value="hemam">ركن الدعم الأكاديمي وأصحاب الهمم فقط</option>
+                    {storyFilterTrack === 'general' && activeGradeObj && (
+                      <option value="grade">الصف الحالي فقط ({activeGradeObj.name})</option>
+                    )}
+                    {activePortalPassport && (
+                      <option value="passport">الجواز المفتوح حاليًا ({activePortalPassport.title})</option>
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-800 mb-1.5">خيار التعامل مع الأسئلة الحالية</label>
+                  <select
+                    value={autoFillMode}
+                    onChange={(e) => setAutoFillMode(e.target.value as 'empty_only' | 'replace_all')}
+                    className="w-full px-3 py-2 border border-amber-300 rounded-xl bg-white font-semibold text-slate-900"
+                  >
+                    <option value="empty_only">القصص التي بلا أسئلة فقط (موصى به — يحافظ على أسئلتك الحالية)</option>
+                    <option value="replace_all">إعادة توليد واستبدال الأسئلة في النطاق المختار</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={autoFillingQuestions}
+                  onClick={() => void handleRunAutoFillQuestions(autoFillScope, autoFillMode)}
+                  className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-bold rounded-xl cursor-pointer disabled:opacity-60"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>{autoFillingQuestions ? 'جاري تعبئة الأسئلة...' : 'بدء التعبئة التلقائية للأسئلة الآن'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {showBulkQuestionImport && (
+            <form
+              onSubmit={handleImportBulkQuestions}
+              className="bg-sky-50/70 border border-sky-300 rounded-2xl p-5 space-y-4 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200 pb-3">
+                <div>
+                  <h3 className="font-display font-bold text-base text-slate-950 flex items-center gap-2">
+                    <FileSpreadsheet className="w-4 h-4 text-sky-800" />
+                    <span>الاستيراد الجماعي للأسئلة من Excel / CSV أو اللصق المباشر</span>
+                  </h3>
+                  <p className="text-slate-700 mt-0.5">
+                    نزّل القالب الجاهز، أضف صفوف الأسئلة لقصص الصفوف كلها في ملف واحد (يمكنك تكرار صف القصة ٥ مرات ووضع الخيارات مفصولة بـ <code className="px-1 bg-white rounded">|</code>)، ثم ارفعه أو الصقه هنا دفعة واحدة.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowBulkQuestionImport(false)}
+                  className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-slate-700 font-semibold cursor-pointer"
+                >
+                  إغلاق
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadQuestionTemplate(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 border border-sky-300 text-sky-950 font-bold rounded-xl cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>تنزيل قالب Excel للقصص الفارغة ({stories.filter((s) => (s.question_count ?? 0) === 0).length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadQuestionTemplate(false)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-semibold rounded-xl cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>تنزيل قالب لكل قصص المنصة ({stories.length})</span>
+                </button>
+                <label className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-sky-800 hover:bg-sky-900 text-white font-bold rounded-xl cursor-pointer">
+                  <Upload className="w-4 h-4" />
+                  <span>رفع ملف CSV / TXT</span>
+                  <input
+                    type="file"
+                    accept=".csv,.txt,.tsv,text/csv,text/plain"
+                    className="hidden"
+                    onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        setBulkQuestionsText(String(reader.result || ''));
+                      };
+                      reader.readAsText(file, 'utf-8');
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-800 mb-1.5">
+                  أو الصق صفوف الجدول هنا مباشرة (من Excel أو Google Sheets أو نص CSV)
+                </label>
+                <textarea
+                  rows={6}
+                  value={bulkQuestionsText}
+                  onChange={(e) => setBulkQuestionsText(e.target.value)}
+                  placeholder="معرف_القصة,الصف,الجواز,رقم_الموقع,عنوان_القصة,نص_السؤال,نوع_السؤال,الخيارات_مفصولة_بـ_|,الإجابة_الصحيحة,الإجابة_النموذجية_أو_التفسير,المهارة"
+                  className="w-full p-3 border border-sky-200 rounded-xl bg-white font-mono-num text-[11px] leading-relaxed"
+                />
+                {bulkQuestionsText.trim() && (() => {
+                  const previewParsed = parseBulkQuestionRows(bulkQuestionsText);
+                  return (
+                    <p className="text-[11px] font-bold text-sky-950 mt-1.5">
+                      تم التعرف على <span className="font-mono-num">{previewParsed.length}</span> سؤال جاهز للاستيراد.
+                    </p>
+                  );
+                })()}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="inline-flex items-center gap-2 font-semibold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={bulkQuestionsReplace}
+                    onChange={(e) => setBulkQuestionsReplace(e.target.checked)}
+                  />
+                  <span>استبدال الأسئلة السابقة للقصص الموجودة في الملف</span>
+                </label>
+                <button
+                  type="submit"
+                  disabled={importingBulkQuestions || !bulkQuestionsText.trim()}
+                  className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white font-bold rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>{importingBulkQuestions ? 'جاري الاستيراد...' : 'استيراد وحفظ الأسئلة'}</span>
+                </button>
+              </div>
+            </form>
+          )}
 
           {/* Single-Passport OR Bulk-All-Passports Copy / Move Panel */}
           {portalTransferModal && (
@@ -4360,7 +4825,18 @@ export function AdminDashboard({ onRefreshPublic, onOpenStudentPreview }: AdminD
                 <h3 className="font-display font-bold text-base text-slate-900">
                   إدارة أسئلة القصة ({storyQuestions.length} أسئلة)
                 </h3>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {storyQuestions.length === 0 && (
+                    <button
+                      type="button"
+                      disabled={autoFillingQuestions}
+                      onClick={() => void handleRunAutoFillQuestions('story', 'empty_only', questionStoryId)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>+ تعبئة ٥ أسئلة قياسية</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {

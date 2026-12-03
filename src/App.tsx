@@ -21,6 +21,9 @@ const LeadershipDashboard = lazy(() =>
 const StoryWorkspace = lazy(() =>
   import('./components/StoryWorkspace').then((m) => ({ default: m.StoryWorkspace }))
 );
+const PlatformTour = lazy(() =>
+  import('./components/PlatformTour').then((m) => ({ default: m.PlatformTour }))
+);
 
 export type EntryPortal = 'student' | 'support' | 'hemam' | 'teacher' | 'leadership' | 'admin';
 
@@ -343,7 +346,29 @@ export default function App() {
             onOpenPortal={handleOpenPortal}
             onOpenHemamAuth={handleOpenHemamAuth}
             onOpenShare={() => setShareModalOpen(true)}
+            onOpenTour={() => setView('tour')}
           />
+        )}
+
+        {view === 'tour' && (
+          <Suspense
+            fallback={
+              <div className="max-w-5xl mx-auto px-4 py-16 text-center text-sm text-slate-600">
+                جاري تجهيز الجولة التعريفية المتحركة...
+              </div>
+            }
+          >
+            <PlatformTour
+              settings={publicData.settings}
+              grades={publicData.grades}
+              passports={publicData.passports}
+              hemamPassports={publicData.hemamPassports || []}
+              badges={publicData.badges}
+              stats={publicData.stats}
+              onExit={() => setView('home')}
+              onStartJourney={handleStartJourney}
+            />
+          </Suspense>
         )}
 
         {(view === 'student_journey' ||
@@ -382,6 +407,10 @@ export default function App() {
               onOpenStory={(sid) => {
                 setSelectedStoryId(sid);
                 setView('student_story');
+              }}
+              onPassportsChanged={() => {
+                setJourneyRefreshKey((k) => k + 1);
+                loadPublic();
               }}
             />
           )}

@@ -47,6 +47,43 @@ h1, h2, h3, h4, .font-display {
     linear-gradient(135deg, #06281C 0%, #0F5132 54%, #115E59 100%);
 }
 
+@keyframes tourFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tourScaleIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.tour-fade-up {
+  animation: tourFadeUp 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.tour-scale-in {
+  animation: tourScaleIn 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tour-fade-up,
+  .tour-scale-in {
+    animation: none !important;
+  }
+}
+
 @media print {
   @page {
     size: auto;

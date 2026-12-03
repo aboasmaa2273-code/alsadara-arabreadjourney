@@ -8,6 +8,7 @@ import {
   GraduationCap,
   Heart,
   PenTool,
+  PlayCircle,
   Share2,
   Shield,
   UserCheck,
@@ -39,6 +40,7 @@ interface HomePageProps {
   onOpenPortal?: (portal: EntryPortal) => void;
   onOpenHemamAuth: () => void;
   onOpenShare: () => void;
+  onOpenTour?: () => void;
 }
 
 const GOALS_LIST = [
@@ -105,6 +107,7 @@ export function HomePage({
   onOpenPortal,
   onOpenHemamAuth,
   onOpenShare,
+  onOpenTour,
 }: HomePageProps) {
   const [heroImgError, setHeroImgError] = useState(false);
 
@@ -290,6 +293,16 @@ export function HomePage({
                         </button>
                       )}
                       <PWAInstallButton variant="hero" />
+                      {onOpenTour && (
+                        <button
+                          type="button"
+                          onClick={onOpenTour}
+                          className="inline-flex items-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-white/12 hover:bg-white/20 border border-white/25 rounded-xl transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <PlayCircle className="w-4 h-4 text-amber-300" />
+                          <span>جولة تعريفية متحركة</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={onOpenShare}
@@ -356,6 +369,16 @@ export function HomePage({
                       )}
 
                       <PWAInstallButton variant="hero" />
+                      {onOpenTour && (
+                        <button
+                          type="button"
+                          onClick={onOpenTour}
+                          className="inline-flex items-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-white/12 hover:bg-white/20 border border-white/25 rounded-xl transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <PlayCircle className="w-4 h-4 text-amber-300" />
+                          <span>جولة تعريفية متحركة</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={onOpenShare}
@@ -913,6 +936,12 @@ export function HomePage({
                 <Share2 className="w-3.5 h-3.5" />
                 <span>مشاركة رابط المنصة عبر التواصل الاجتماعي</span>
               </button>
+              {onOpenTour && (
+                <button type="button" onClick={onOpenTour} className="inline-flex items-center gap-1.5 text-amber-300 hover:text-amber-200 cursor-pointer">
+                  <PlayCircle className="w-3.5 h-3.5" />
+                  <span>تشغيل الجولة التعريفية المتحركة بالصوت</span>
+                </button>
+              )}
             </div>
           </div>
           <div className="space-y-2">

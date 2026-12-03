@@ -5,6 +5,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 
 export type AppView =
   | 'home'
+  | 'tour'
   | 'student_journey'
   | 'student_passport'
   | 'student_story'
@@ -54,6 +55,7 @@ export function Navbar({
             action: () => onNavigate('student_portfolio'),
             active: currentView === 'student_portfolio',
           },
+          { label: 'جولة تعريفية', action: () => onNavigate('tour'), active: currentView === 'tour' },
         ]
       : user?.role === 'teacher'
       ? [
@@ -74,6 +76,7 @@ export function Navbar({
               currentView === 'student_portfolio',
             isPreview: true,
           },
+          { label: 'جولة تعريفية', action: () => onNavigate('tour'), active: currentView === 'tour' },
         ]
       : user?.role === 'leadership'
       ? [
@@ -94,6 +97,7 @@ export function Navbar({
               currentView === 'student_portfolio',
             isPreview: true,
           },
+          { label: 'جولة تعريفية', action: () => onNavigate('tour'), active: currentView === 'tour' },
         ]
       : user?.role === 'admin'
       ? [
@@ -130,6 +134,7 @@ export function Navbar({
           { label: 'رحلة القارئ', action: () => scrollToSection('section-journey', onNavigate) },
           { label: 'الأهداف والمهارات', action: () => scrollToSection('section-goals', onNavigate) },
           { label: 'فريق العمل', action: () => scrollToSection('section-team', onNavigate) },
+          { label: 'جولة تعريفية', action: () => onNavigate('tour'), active: currentView === 'tour' },
         ];
 
   return (

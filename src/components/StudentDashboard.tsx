@@ -6,6 +6,7 @@ import {
   BookMarked,
   BookOpen,
   CheckCircle2,
+  Eye,
   Heart,
   Lock,
   Plus,
@@ -38,6 +39,7 @@ interface StudentDashboardProps {
   onSelectPassport: (passportId: number) => void;
   onBackToJourney: () => void;
   onOpenStory: (storyId: number) => void;
+  onPassportsChanged?: () => void;
 }
 
 export function StudentDashboard({
@@ -50,10 +52,14 @@ export function StudentDashboard({
   onSelectPassport,
   onBackToJourney,
   onOpenStory,
+  onPassportsChanged,
 }: StudentDashboardProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [previewNotice, setPreviewNotice] = useState('');
+  const [hiddenPassports, setHiddenPassports] = useState<Array<{ id: number; title: string }>>([]);
+  const [previewRole, setPreviewRole] = useState<string | null>(null);
+  const [unhidingAll, setUnhidingAll] = useState(false);
 
   // Journey state
   const [student, setStudent] = useState<{
@@ -144,6 +150,8 @@ export function StudentDashboard({
 
     if (mode === 'journey') {
       apiFetch<{
+        previewRole?: string;
+        hiddenPassports?: Array<{ id: number; title: string }>;
         student: typeof student;
         platformName?: string;
         schoolNameFallback?: string;
@@ -154,13 +162,19 @@ export function StudentDashboard({
       }>(`/api/student/journey${previewQuery}`)
         .then((d) => {
           if (!active) return;
-          setStudent(d.student);
+          setPreviewRole(d.previewRole || null);
+          setHiddenPassports(Array.isArray(d.hiddenPassports) ? d.hiddenPassports : []);
+          setStudent(d.student ?? null);
           setPlatformName(d.platformName || '');
           setSchoolNameFallback(d.schoolNameFallback || 'مدرسة الصدارة');
-          setPassports(d.passports);
-          setJourneyCertificates(d.certificates || []);
-          setRecentProgress(d.recentProgress);
-          setCounts(d.counts);
+          setPassports(Array.isArray(d.passports) ? d.passports : []);
+          setJourneyCertificates(Array.isArray(d.certificates) ? d.certificates : []);
+          setRecentProgress(d.recentProgress ?? null);
+          setCounts({
+            completedStories: Number(d.counts?.completedStories ?? 0),
+            vocabCount: Number(d.counts?.vocabCount ?? 0),
+            badgesCount: Number(d.counts?.badgesCount ?? 0),
+          });
         })
         .catch((err) => active && setError(err instanceof Error ? err.message : 'تعذر تحميل الرحلة.'))
         .finally(() => active && setLoading(false));
@@ -173,8 +187,8 @@ export function StudentDashboard({
       }>(`/api/student/passports/${selectedPassportId}/stories`)
         .then((d) => {
           if (!active) return;
-          setActivePassport(d.passport);
-          setStories(d.stories);
+          setActivePassport(d.passport ?? null);
+          setStories(Array.isArray(d.stories) ? d.stories : []);
           setPassportCertificate(d.passportCertificate || null);
           if (d.studentMeta) {
             setPassportStudentMeta({
@@ -187,7 +201,7 @@ export function StudentDashboard({
         .finally(() => active && setLoading(false));
     } else if (mode === 'vocab') {
       apiFetch<{ items: VocabularyItem[] }>('/api/student/vocabulary')
-        .then((d) => active && setVocabItems(d.items))
+        .then((d) => active && setVocabItems(Array.isArray(d.items) ? d.items : []))
         .catch((err) => active && setError(err instanceof Error ? err.message : 'تعذر تحميل المفردات.'))
         .finally(() => active && setLoading(false));
     } else if (mode === 'portfolio') {
@@ -204,21 +218,23 @@ export function StudentDashboard({
       }>(`/api/student/portfolio${previewQuery}`)
         .then((d) => {
           if (!active) return;
-          setStudent(d.student);
+          setStudent(d.student ?? null);
           setPortfolioData({
-            platform_name: d.settings.platform_name,
-            school_name: d.settings.school_name,
-            passportProgress: d.passportProgress,
-            storiesProgress: d.storiesProgress,
-            summaries: d.summaries,
-            vocab: d.vocab,
-            badges: d.badges,
-            certificates: d.certificates,
-            skills: d.skills,
+            platform_name: d.settings?.platform_name || '',
+            school_name: d.settings?.school_name || 'مدرسة الصدارة',
+            passportProgress: Array.isArray(d.passportProgress) ? d.passportProgress : [],
+            storiesProgress: Array.isArray(d.storiesProgress) ? d.storiesProgress : [],
+            summaries: Array.isArray(d.summaries) ? d.summaries : [],
+            vocab: Array.isArray(d.vocab) ? d.vocab : [],
+            badges: Array.isArray(d.badges) ? d.badges : [],
+            certificates: Array.isArray(d.certificates) ? d.certificates : [],
+            skills: Array.isArray(d.skills) ? d.skills : [],
           });
         })
         .catch((err) => active && setError(err instanceof Error ? err.message : 'تعذر تحميل ملف الإنجاز.'))
         .finally(() => active && setLoading(false));
+    } else {
+      setLoading(false);
     }
 
     return () => {
@@ -356,12 +372,12 @@ export function StudentDashboard({
             </div>
             <div className="bg-[#E4F2FB] border border-[#89C2E8] rounded-xl px-4 py-3">
               <p className="text-[11px] font-bold text-sky-950">قصص مكتملة</p>
-              <p className="font-mono-num text-xl font-extrabold text-sky-900">{counts.completedStories}</p>
+              <p className="font-mono-num text-xl font-extrabold text-sky-900">{counts?.completedStories ?? 0}</p>
             </div>
             <div className="bg-[#ECEBFF] border border-[#A7A3EE] rounded-xl px-4 py-3">
               <p className="text-[11px] font-bold text-indigo-950">مفردات وأوسمة</p>
               <p className="font-mono-num text-xl font-extrabold text-indigo-900">
-                {counts.vocabCount} · {counts.badgesCount}
+                {counts?.vocabCount ?? 0} · {counts?.badgesCount ?? 0}
               </p>
             </div>
           </div>
@@ -446,6 +462,46 @@ export function StudentDashboard({
               جواز رحلتي في تحدي القراءة · مداد - MIDAD
             </span>
           </div>
+          {isPreviewMode && hiddenPassports.length > 0 && (
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <p className="text-xs font-extrabold text-amber-950">
+                  تنبيه المعاينة: توجد {hiddenPassports.length} جوازات مخفية حاليًا عن الطلاب في هذا المسار
+                </p>
+                <p className="text-xs text-amber-900">
+                  الجوازات المخفية: {hiddenPassports.map((hp) => hp.title).join(' · ')}
+                </p>
+              </div>
+              {previewRole === 'admin' && (
+                <button
+                  type="button"
+                  disabled={unhidingAll}
+                  onClick={async () => {
+                    setUnhidingAll(true);
+                    try {
+                      await apiFetch('/api/admin/passports/bulk-visibility', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          gradeId: previewGradeId,
+                          track: previewTrack,
+                          is_hidden: false,
+                        }),
+                      });
+                      onPassportsChanged?.();
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : 'تعذر إظهار الجوازات المخفية.');
+                    } finally {
+                      setUnhidingAll(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  <Eye className="w-4 h-4" />
+                  <span>{unhidingAll ? 'جاري الإظهار...' : `إظهار الجوازات المخفية (${hiddenPassports.length})`}</span>
+                </button>
+              )}
+            </div>
+          )}
           {passports.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-600">
               لا توجد جوازات قرائية متاحة حالياً في هذا المسار. يرجى المتابعة مع معلمك أو إدارة المنصة.

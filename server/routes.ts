@@ -1238,8 +1238,17 @@ export function createApiRouter(): Router {
           allGrades.find((g) => g.is_active === 1) ||
           allGrades[0];
         const targetGradeId = targetGrade?.id || 1;
-        const [studentPassports, settings] = await Promise.all([
+        const [studentPassports, hiddenRows, settings] = await Promise.all([
           getPassportsForStudent(targetGradeId, requestedTrack),
+          db
+            .select({ id: passports.id, title: passports.title })
+            .from(passports)
+            .where(
+              requestedTrack === 'hemam'
+                ? and(eq(passports.track, 'hemam'), eq(passports.is_hidden, 1))
+                : and(eq(passports.grade_id, targetGradeId), eq(passports.track, 'general'), eq(passports.is_hidden, 1))
+            )
+            .orderBy(asc(passports.order_index), asc(passports.id)),
           getSettings(),
         ]);
 
@@ -1278,6 +1287,8 @@ export function createApiRouter(): Router {
 
         return res.json({
           isPreview: true,
+          previewRole: req.sessionUser!.role,
+          hiddenPassports: hiddenRows,
           student: {
             id: 0,
             full_name: `معاينة صفحة الطالب (${previewActor})`,
@@ -5402,6 +5413,616 @@ export function createApiRouter(): Router {
       await db.delete(questions).where(eq(questions.id, Number(req.params.id)));
       triggerAutoExternalSync('question_deleted');
       res.json({ ok: true });
+    })
+  );
+
+  function buildStandardQuestionsForStory(storyRow: {
+    id: number;
+    title: string;
+    difficulty: string;
+    key_vocab: string;
+    track: string;
+    level_order: number;
+  }) {
+    const title = (storyRow.title || 'هذه القصة').trim();
+    const isHemam = storyRow.track === 'hemam';
+    const isLower = !isHemam && (storyRow.level_order || 5) <= 4;
+    const diffLabel = isHemam ? 'ميسّر' : storyRow.difficulty || (isLower ? 'مبتدئ' : 'متوسط');
+
+    const rawVocab = parseJsonSafe<Array<{ word?: string; meaning?: string }>>(storyRow.key_vocab, [])
+      .map((v) => ({
+        word: String(v?.word || '').trim(),
+        meaning: String(v?.meaning || '').trim(),
+      }))
+      .filter((v) => v.word.length > 0 && v.meaning.length > 0);
+
+    const uniqueVocab: Array<{ word: string; meaning: string }> = [];
+    const seenMeanings = new Set<string>();
+    for (const v of rawVocab) {
+      if (!seenMeanings.has(v.meaning)) {
+        seenMeanings.add(v.meaning);
+        uniqueVocab.push(v);
+      }
+    }
+
+    const vocabQuestion =
+      uniqueVocab.length >= 3
+        ? (() => {
+            const target = uniqueVocab[0];
+            const d1 = uniqueVocab[1];
+            const d2 = uniqueVocab[2];
+            const rot = storyRow.id % 3;
+            const opts =
+              rot === 0
+                ? [target.meaning, d1.meaning, d2.meaning]
+                : rot === 1
+                ? [d1.meaning, target.meaning, d2.meaning]
+                : [d1.meaning, d2.meaning, target.meaning];
+            return {
+              story_id: storyRow.id,
+              order_index: 4,
+              question_type: 'context_meaning',
+              prompt: `ما المعنى الأقرب لكلمة «${target.word}» الواردة في قصة «${title}»؟`,
+              options: JSON.stringify(opts),
+              correct_answer: target.meaning,
+              model_answer: target.meaning,
+              feedback_explanation: `أحسنت! تعني كلمة «${target.word}»: ${target.meaning}.`,
+              feedback_focus: `مراجعة معنى كلمة «${target.word}» داخل سياق القصة.`,
+              skill_tag: 'استنتاج المعاني من السياق',
+              difficulty: diffLabel,
+              is_active: 1,
+            };
+          })()
+        : {
+            story_id: storyRow.id,
+            order_index: 4,
+            question_type: 'discover_vocab',
+            prompt: isHemam
+              ? `اختر كلمة جديدة أعجبتك من قصة «${title}» واكتب معناها أو ضعها في جملة قصيرة.`
+              : isLower
+              ? `استخرج كلمة جديدة من قصة «${title}» واكتب معناها ثم وظّفها في جملة مفيدة.`
+              : `اختر مفردةً لافتة من قصة «${title}»، واشرح معناها من السياق ثم وظّفها في جملة فصيحة من إنشائك.`,
+            options: '[]',
+            correct_answer: '',
+            model_answer: 'ذكر الكلمة الجديدة وتوضيح معناها وتوظيفها في جملة سليمة واضحة.',
+            feedback_explanation: 'أحسنت! إثراء رصيدك اللغوي بالمفردات وتوظيفها في جمل يزيد من جمال تعبيرك.',
+            feedback_focus: 'استخراج مفردة من النص وربطها بجملة من إنشائك.',
+            skill_tag: 'إثراء المفردات والتوظيف',
+            difficulty: diffLabel,
+            is_active: 1,
+          };
+
+    if (isHemam) {
+      return [
+        {
+          story_id: storyRow.id,
+          order_index: 1,
+          question_type: 'main_idea',
+          prompt: `ما الفكرة الرئيسة في قصة «${title}»؟ عبّر عنها بجملة بسيطة واضحة.`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: `توضيح الموضوع الأساسي الذي تتحدث عنه قصة «${title}» بعبارة واضحة.`,
+          feedback_explanation: 'ممتاز! تحديد الفكرة الرئيسة يساعدك على فهم رسالة القصة بسهولة.',
+          feedback_focus: 'التفكير في موضوع القصة العام من البداية إلى النهاية.',
+          skill_tag: 'تحديد الفكرة الرئيسة',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+        {
+          story_id: storyRow.id,
+          order_index: 2,
+          question_type: 'analyze_character',
+          prompt: `اذكر شخصيةً أعجبتك في قصة «${title}»، وما العمل الجميل الذي قامت به؟`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: 'تسمية إحدى شخصيات القصة وذكر موقف إيجابي أو عمل قامت به.',
+          feedback_explanation: 'رائع! التعرّف على الشخصيات وأفعالها يقرّبك أكثر من أحداث القصة.',
+          feedback_focus: 'تذكّر أبطال القصة وأبرز موقف لكل شخصية.',
+          skill_tag: 'فهم الشخصيات',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+        {
+          story_id: storyRow.id,
+          order_index: 3,
+          question_type: 'value_learned',
+          prompt: `ما الدرس الجميل أو القيمة التي تعلّمتها من قصة «${title}»؟`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: 'ذكر قيمة إيجابية مستفادة من القصة مثل التعاون أو الصدق أو المثابرة.',
+          feedback_explanation: 'أحسنت! القراءة تزرع فينا القيم الجميلة التي نطبّقها في حياتنا.',
+          feedback_focus: 'استخلاص الرسالة التربوية أو السلوك الإيجابي من القصة.',
+          skill_tag: 'استخلاص القيم',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+        vocabQuestion,
+        {
+          story_id: storyRow.id,
+          order_index: 5,
+          question_type: 'opinion',
+          prompt: `هل أعجبتك نهاية قصة «${title}»؟ اذكر السبب بكلماتك الجميلة.`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: 'إبداء الرأي في نهاية القصة مع ذكر سبب بسيط وواضح.',
+          feedback_explanation: 'شكرًا لمشاركة رأيك! تعبيرك الشخصي عن القصة دليل على فهمك واستمتاعك بالقراءة.',
+          feedback_focus: 'تبرير الرأي الشخصي بذكر سبب واضح من القصة.',
+          skill_tag: 'إبداء الرأي والتعبير',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+      ];
+    }
+
+    if (isLower) {
+      return [
+        {
+          story_id: storyRow.id,
+          order_index: 1,
+          question_type: 'main_idea',
+          prompt: `عمّن تتحدث قصة «${title}»؟ وما الفكرة الرئيسة التي تدور حولها؟`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: `توضيح الفكرة الأساسية والشخصيات الرئيسة في قصة «${title}» بجملة مترابطة.`,
+          feedback_explanation: 'إجابة جميلة! فهم الفكرة الرئيسة هو الخطوة الأولى لقراءة واعية.',
+          feedback_focus: 'تلخيص محور القصة في جملة واحدة واضحة.',
+          skill_tag: 'تحديد الفكرة الرئيسة',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+        {
+          story_id: storyRow.id,
+          order_index: 2,
+          question_type: 'analyze_event',
+          prompt: `اذكر حدثًا مهمًا وقع في قصة «${title}»، وكيف تصرّف أبطالها تجاهه؟`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: 'وصف موقف محوري من أحداث القصة وبيان رد فعل الشخصيات.',
+          feedback_explanation: 'أحسنت! تتبّع الأحداث وتصرّفات الشخصيات ينمّي قدرتك على التحليل.',
+          feedback_focus: 'الربط بين الحدث المهم وتصرّف الشخصيات.',
+          skill_tag: 'تحليل الأحداث والشخصيات',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+        {
+          story_id: storyRow.id,
+          order_index: 3,
+          question_type: 'cause_effect',
+          prompt: `اذكر سببًا ونتيجةً لاحظتهما أثناء قراءتك لقصة «${title}».`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: 'ذكر موقف أو فعل (السبب) وما ترتب عليه من أحداث لاحقة (النتيجة).',
+          feedback_explanation: 'رائع! إدراك علاقة السبب بالنتيجة يساعدك على فهم تسلسل الحكاية.',
+          feedback_focus: 'طرح سؤال: لماذا حدث ذلك؟ وماذا نتج عنه؟',
+          skill_tag: 'السبب والنتيجة',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+        vocabQuestion,
+        {
+          story_id: storyRow.id,
+          order_index: 5,
+          question_type: 'value_learned',
+          prompt: `ما القيمة الإيجابية التي تعلّمتها من قصة «${title}»، وكيف تطبّقها في مدرستك أو بيتك؟`,
+          options: '[]',
+          correct_answer: '',
+          model_answer: 'تحديد قيمة تربوية مستخلصة من القصة مع مثال واقعي لتطبيقها.',
+          feedback_explanation: 'ممتاز! ربط القصة بحياتك اليومية يجعل القراءة أكثر فائدة ومتعة.',
+          feedback_focus: 'ربط الدرس المستفاد بموقف عملي في حياتك.',
+          skill_tag: 'القيم والربط بالحياة',
+          difficulty: diffLabel,
+          is_active: 1,
+        },
+      ];
+    }
+
+    return [
+      {
+        story_id: storyRow.id,
+        order_index: 1,
+        question_type: 'main_idea',
+        prompt: `حدّد الفكرة الرئيسة والرسالة المحورية التي تسعى قصة «${title}» إلى إيصالها للقارئ.`,
+        options: '[]',
+        correct_answer: '',
+        model_answer: `صياغة الفكرة المركزية والهدف التربوي أو الإنساني في قصة «${title}» بأسلوب القارئ.`,
+        feedback_explanation: 'أحسنت! استخلاص الرسالة المحورية يدل على قراءة عميقة لما بين السطور.',
+        feedback_focus: 'التمييز بين الأحداث الفرعية والرسالة الشاملة للقصة.',
+        skill_tag: 'تحديد الفكرة الرئيسة',
+        difficulty: diffLabel,
+        is_active: 1,
+      },
+      {
+        story_id: storyRow.id,
+        order_index: 2,
+        question_type: 'analyze_character',
+        prompt: `حلّل إحدى الشخصيات المؤثرة في قصة «${title}»، مبيّنًا دوافعها وأثر قراراتها في مسار الأحداث.`,
+        options: '[]',
+        correct_answer: '',
+        model_answer: 'تحليل سمات الشخصية ودوافع تصرفها ونتائج قراراتها داخل القصة.',
+        feedback_explanation: 'تحليل موفق! ربط دوافع الشخصية بقراراتها يُعمّق فهمك للبناء السردي.',
+        feedback_focus: 'تفسير سلوك الشخصية بالاستناد إلى مواقفها في النص.',
+        skill_tag: 'تحليل الشخصيات',
+        difficulty: diffLabel,
+        is_active: 1,
+      },
+      {
+        story_id: storyRow.id,
+        order_index: 3,
+        question_type: 'cause_effect',
+        prompt: `اشرح علاقة سبب ونتيجة بارزة في قصة «${title}»، موضحًا كيف أسهمت في تطوّر الحبكة.`,
+        options: '[]',
+        correct_answer: '',
+        model_answer: 'توضيح حدث سببي محدد والنتيجة المترتبة عليه وأثرهما في تصاعد القصة أو حلّها.',
+        feedback_explanation: 'رائع! تتبّع العلاقات السببية يكشف الترابط المنطقي بين أجزاء القصة.',
+        feedback_focus: 'بيان كيف قاد الموقف الأول إلى النتيجة النهائية.',
+        skill_tag: 'تحديد السبب والنتيجة',
+        difficulty: diffLabel,
+        is_active: 1,
+      },
+      vocabQuestion,
+      {
+        story_id: storyRow.id,
+        order_index: 5,
+        question_type: 'critique',
+        prompt: `أبدِ رأيك النقدي في أحد مواقف قصة «${title}» أو نهايتها مع التعليل، وكيف توظّف قيمتها في حياتك اليومية؟`,
+        options: '[]',
+        correct_answer: '',
+        model_answer: 'تقديم رأي معلّل بدليل من القصة وربطه بموقف حياتي واقعي.',
+        feedback_explanation: 'إبداع جميل! الجمع بين النقد المعلّل والربط بالحياة هو جوهر القراءة الناقدة.',
+        feedback_focus: 'دعم الرأي بتعليل واضح ومثال واقعي.',
+        skill_tag: 'النقد والربط بالحياة',
+        difficulty: diffLabel,
+        is_active: 1,
+      },
+    ];
+  }
+
+  router.post(
+    '/admin/questions/auto-fill',
+    requireContentEditor,
+    asyncHandler(async (req, res) => {
+      const b = (req.body || {}) as {
+        scope?: 'all' | 'hemam' | 'grade' | 'passport' | 'story';
+        gradeId?: number;
+        passportId?: number;
+        storyId?: number;
+        mode?: 'empty_only' | 'replace_all';
+      };
+
+      const scope = b.scope || 'all';
+      const mode = b.mode === 'replace_all' ? 'replace_all' : 'empty_only';
+
+      const conditions = [];
+      if (scope === 'hemam') {
+        conditions.push(eq(passports.track, 'hemam'));
+      } else if (scope === 'grade') {
+        const gId = Number(b.gradeId || 0);
+        if (!Number.isInteger(gId) || gId <= 0) {
+          return res.status(400).json({ error: 'يرجى اختيار الصف الدراسي المطلوب.' });
+        }
+        conditions.push(and(eq(stories.grade_id, gId), eq(passports.track, 'general')));
+      } else if (scope === 'passport') {
+        const pId = Number(b.passportId || 0);
+        if (!Number.isInteger(pId) || pId <= 0) {
+          return res.status(400).json({ error: 'يرجى اختيار الجواز المطلوب.' });
+        }
+        conditions.push(eq(stories.passport_id, pId));
+      } else if (scope === 'story') {
+        const sId = Number(b.storyId || 0);
+        if (!Number.isInteger(sId) || sId <= 0) {
+          return res.status(400).json({ error: 'يرجى تحديد القصة المطلوبة.' });
+        }
+        conditions.push(eq(stories.id, sId));
+      }
+
+      const matchedStories = await db
+        .select({
+          id: stories.id,
+          title: stories.title,
+          difficulty: stories.difficulty,
+          key_vocab: stories.key_vocab,
+          track: passports.track,
+          level_order: grades.level_order,
+        })
+        .from(stories)
+        .innerJoin(passports, eq(passports.id, stories.passport_id))
+        .innerJoin(grades, eq(grades.id, stories.grade_id))
+        .where(conditions.length > 0 ? and(...conditions) : undefined);
+
+      if (matchedStories.length === 0) {
+        return res.status(400).json({ error: 'لا توجد قصص مطابقة للنطاق المحدد.' });
+      }
+
+      const matchedIds = matchedStories.map((s) => s.id);
+      const countRows = await db
+        .select({ story_id: questions.story_id, c: sql<number>`count(*)::int` })
+        .from(questions)
+        .where(inArray(questions.story_id, matchedIds))
+        .groupBy(questions.story_id);
+      const countMap = new Map<number, number>(countRows.map((r) => [r.story_id, r.c]));
+
+      const targetStories =
+        mode === 'replace_all'
+          ? matchedStories
+          : matchedStories.filter((s) => (countMap.get(s.id) || 0) === 0);
+
+      if (targetStories.length === 0) {
+        return res.json({
+          ok: true,
+          storiesUpdated: 0,
+          questionsCreated: 0,
+          skippedStories: matchedStories.length,
+        });
+      }
+
+      const targetIds = targetStories.map((s) => s.id);
+      const toInsert = targetStories.flatMap((s) => buildStandardQuestionsForStory(s));
+
+      await db.transaction(async (tx) => {
+        if (mode === 'replace_all') {
+          for (let i = 0; i < targetIds.length; i += 500) {
+            await tx.delete(questions).where(inArray(questions.story_id, targetIds.slice(i, i + 500)));
+          }
+        }
+        for (let i = 0; i < toInsert.length; i += 400) {
+          await tx.insert(questions).values(toInsert.slice(i, i + 400));
+        }
+      });
+
+      triggerAutoExternalSync('questions_auto_filled');
+      res.json({
+        ok: true,
+        storiesUpdated: targetStories.length,
+        questionsCreated: toInsert.length,
+        skippedStories: matchedStories.length - targetStories.length,
+      });
+    })
+  );
+
+  router.post(
+    '/admin/questions/import',
+    requireContentEditor,
+    asyncHandler(async (req, res) => {
+      const b = (req.body || {}) as {
+        rows?: Array<{
+          storyId?: number;
+          gradeName?: string;
+          passportTitle?: string;
+          slotNumber?: number;
+          storyTitle?: string;
+          prompt?: string;
+          questionType?: string;
+          options?: string[];
+          correctAnswer?: string;
+          modelAnswer?: string;
+          feedbackExplanation?: string;
+          feedbackFocus?: string;
+          skillTag?: string;
+          difficulty?: string;
+        }>;
+        replaceExisting?: boolean;
+      };
+
+      const rawRows = Array.isArray(b.rows) ? b.rows : [];
+      if (rawRows.length === 0) {
+        return res.status(400).json({ error: 'لا توجد صفوف أسئلة صالحة للاستيراد.' });
+      }
+      if (rawRows.length > 5000) {
+        return res.status(400).json({ error: 'الحد الأقصى للدفعة الواحدة هو ٥٠٠٠ سؤال؛ يرجى تقسيم الملف إلى دفعتين.' });
+      }
+
+      const replaceExisting = Boolean(b.replaceExisting);
+
+      const normalizeText = (s: string) =>
+        normalizeDigits(String(s || ''))
+          .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .toLowerCase();
+
+      const QUESTION_TYPE_REVERSE: Record<string, string> = {
+        'اختيار من متعدد': 'mcq',
+        'سؤال مفتوح': 'open',
+        'تحديد الفكرة الرئيسة': 'main_idea',
+        'تحديد الفكرة الفرعية': 'sub_idea',
+        'استنتاج معنى من السياق': 'context_meaning',
+        'تفسير موقف': 'interpret_stance',
+        'تحليل شخصية': 'analyze_character',
+        'تحليل حدث': 'analyze_event',
+        'تحديد السبب والنتيجة': 'cause_effect',
+        'اختيار دليل من النص': 'text_evidence',
+        'إبداء الرأي': 'opinion',
+        'تبرير الرأي': 'justify_opinion',
+        'نقد موقف أو فكرة': 'critique',
+        'الربط بالحياة الواقعية': 'real_life_link',
+        'مقارنة بين شخصيتين أو موقفين': 'compare',
+        'ترتيب الأحداث': 'order_events',
+        'توقع نهاية': 'predict_ending',
+        'اقتراح نهاية مختلفة': 'propose_ending',
+        'تحديد قيمة مستفادة': 'value_learned',
+        'اكتشاف مفردة جديدة': 'discover_vocab',
+        'توظيف المفردة في جملة': 'use_vocab_sentence',
+        'التفكير الإبداعي': 'creative_thinking',
+      };
+
+      const allStories = await db
+        .select({
+          id: stories.id,
+          title: stories.title,
+          slot_number: stories.slot_number,
+          difficulty: stories.difficulty,
+          passport_id: stories.passport_id,
+          passport_title: passports.title,
+          passport_badge: passports.badge_label,
+          passport_order: passports.order_index,
+          track: passports.track,
+          grade_id: stories.grade_id,
+          grade_name: grades.name,
+        })
+        .from(stories)
+        .innerJoin(passports, eq(passports.id, stories.passport_id))
+        .innerJoin(grades, eq(grades.id, stories.grade_id));
+
+      const storyById = new Map(allStories.map((s) => [s.id, s]));
+
+      const resolveStory = (r: NonNullable<typeof b.rows>[number]) => {
+        const directId = Number(r.storyId || 0);
+        if (directId > 0 && storyById.has(directId)) {
+          return storyById.get(directId)!;
+        }
+
+        const gNorm = normalizeText(r.gradeName || '');
+        const pNorm = normalizeText(r.passportTitle || '');
+        const stNorm = normalizeText(r.storyTitle || '');
+        const slotNum = Number(r.slotNumber || 0);
+
+        let candidates = allStories;
+        if (gNorm) {
+          const isHemamHint = gNorm.includes('همم') || gNorm.includes('دعم');
+          candidates = candidates.filter((s) =>
+            isHemamHint ? s.track === 'hemam' : normalizeText(s.grade_name) === gNorm
+          );
+        }
+        if (pNorm && candidates.length > 0) {
+          const pNumMatch = pNorm.match(/^(\d+)$/) || pNorm.match(/(?:الجواز|رقم)\s*(\d+)/);
+          const pOrder = pNumMatch ? Number(pNumMatch[1]) : 0;
+          candidates = candidates.filter(
+            (s) =>
+              normalizeText(s.passport_title) === pNorm ||
+              normalizeText(s.passport_badge) === pNorm ||
+              (pOrder > 0 && s.passport_order === pOrder)
+          );
+        }
+        if (stNorm && candidates.length > 0) {
+          const byTitle = candidates.filter((s) => normalizeText(s.title) === stNorm);
+          if (byTitle.length > 0) return byTitle[0];
+        }
+        if (slotNum > 0 && candidates.length > 0) {
+          const bySlot = candidates.filter((s) => s.slot_number === slotNum);
+          if (bySlot.length > 0) return bySlot[0];
+        }
+        if (!gNorm && !pNorm && stNorm) {
+          const globalTitleMatches = allStories.filter((s) => normalizeText(s.title) === stNorm);
+          if (globalTitleMatches.length === 1) return globalTitleMatches[0];
+        }
+        return null;
+      };
+
+      const matchedByStory = new Map<
+        number,
+        Array<{
+          prompt: string;
+          questionType: string;
+          options: string[];
+          correctAnswer: string;
+          modelAnswer: string;
+          feedbackExplanation: string;
+          feedbackFocus: string;
+          skillTag: string;
+          difficulty: string;
+        }>
+      >();
+      let skippedRows = 0;
+
+      for (const r of rawRows) {
+        const prompt = String(r.prompt || '').trim();
+        const story = resolveStory(r);
+        if (!story || prompt.length < 3) {
+          skippedRows += 1;
+          continue;
+        }
+        const options = Array.isArray(r.options)
+          ? r.options.map((o) => String(o || '').trim()).filter(Boolean)
+          : [];
+        let correctAnswer = String(r.correctAnswer || '').trim();
+        if (options.length > 0) {
+          const idxNum = Number(normalizeDigits(correctAnswer));
+          if (!options.includes(correctAnswer) && Number.isInteger(idxNum) && idxNum >= 1 && idxNum <= options.length) {
+            correctAnswer = options[idxNum - 1];
+          } else if (!options.includes(correctAnswer)) {
+            const fuzzy = options.find((o) => normalizeText(o) === normalizeText(correctAnswer));
+            correctAnswer = fuzzy || options[0];
+          }
+        }
+
+        const rawType = String(r.questionType || '').trim();
+        const mappedType =
+          QUESTION_TYPE_REVERSE[rawType] ||
+          (rawType && /^[a-z_]+$/.test(rawType) ? rawType : options.length > 0 ? 'mcq' : 'open');
+
+        const arr = matchedByStory.get(story.id) || [];
+        arr.push({
+          prompt,
+          questionType: mappedType,
+          options,
+          correctAnswer,
+          modelAnswer: String(r.modelAnswer || '').trim(),
+          feedbackExplanation: String(r.feedbackExplanation || '').trim(),
+          feedbackFocus: String(r.feedbackFocus || '').trim(),
+          skillTag: String(r.skillTag || '').trim() || 'الفهم القرائي',
+          difficulty: String(r.difficulty || '').trim() || story.difficulty || 'متوسط',
+        });
+        matchedByStory.set(story.id, arr);
+      }
+
+      if (matchedByStory.size === 0) {
+        return res.status(400).json({
+          error: 'تعذر ربط أي صف بقصص المنصة. يرجى استخدام القالب المُنزَّل أو التأكد من معرف/اسم القصة.',
+        });
+      }
+
+      const targetStoryIds = Array.from(matchedByStory.keys());
+      const existingOrderRows = replaceExisting
+        ? []
+        : await db
+            .select({
+              story_id: questions.story_id,
+              max_order: sql<number>`coalesce(max(${questions.order_index}), 0)::int`,
+            })
+            .from(questions)
+            .where(inArray(questions.story_id, targetStoryIds))
+            .groupBy(questions.story_id);
+      const maxOrderMap = new Map<number, number>(existingOrderRows.map((r) => [r.story_id, r.max_order]));
+
+      const toInsert: Array<typeof questions.$inferInsert> = [];
+      for (const [sId, items] of matchedByStory.entries()) {
+        let nextOrder = replaceExisting ? 1 : (maxOrderMap.get(sId) || 0) + 1;
+        for (const item of items) {
+          toInsert.push({
+            story_id: sId,
+            order_index: nextOrder++,
+            question_type: item.questionType,
+            prompt: item.prompt,
+            options: JSON.stringify(item.options),
+            correct_answer: item.correctAnswer,
+            model_answer: item.modelAnswer,
+            feedback_explanation: item.feedbackExplanation,
+            feedback_focus: item.feedbackFocus,
+            skill_tag: item.skillTag,
+            difficulty: item.difficulty,
+            is_active: 1,
+          });
+        }
+      }
+
+      await db.transaction(async (tx) => {
+        if (replaceExisting) {
+          for (let i = 0; i < targetStoryIds.length; i += 500) {
+            await tx.delete(questions).where(inArray(questions.story_id, targetStoryIds.slice(i, i + 500)));
+          }
+        }
+        for (let i = 0; i < toInsert.length; i += 400) {
+          await tx.insert(questions).values(toInsert.slice(i, i + 400));
+        }
+      });
+
+      triggerAutoExternalSync('questions_imported');
+      res.json({
+        ok: true,
+        importedCount: toInsert.length,
+        affectedStories: targetStoryIds.length,
+        skippedRows,
+      });
     })
   );
 

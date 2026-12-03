@@ -29,15 +29,21 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
       window.clearTimeout(timer);
       const text = await res.text();
       let data: unknown = {};
+      let parseFailed = false;
       try {
         data = text ? JSON.parse(text) : {};
       } catch {
+        parseFailed = true;
         data = { error: 'استجابة غير متوقعة من الخادم.' };
       }
 
       if (!res.ok) {
         const errObj = data as { error?: string };
         throw new Error(errObj.error || `حدث خطأ غير متوقع (${res.status})`);
+      }
+
+      if (parseFailed) {
+        throw new Error('استجابة غير متوقعة من الخادم.');
       }
 
       return data as T;

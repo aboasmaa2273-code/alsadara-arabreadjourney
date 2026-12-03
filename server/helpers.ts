@@ -82,18 +82,20 @@ export async function awardPoints(
 
 export async function getPassportsForStudent(gradeId: number, track: string) {
   const safeTrack = track === 'hemam' ? 'hemam' : 'general';
-  let rows = await db
-    .select()
-    .from(passports)
-    .where(and(eq(passports.grade_id, gradeId), eq(passports.track, safeTrack), eq(passports.is_hidden, 0)))
-    .orderBy(asc(passports.order_index));
-  if (rows.length === 0 && safeTrack === 'hemam') {
-    rows = await db
+  if (safeTrack === 'hemam') {
+    return db
       .select()
       .from(passports)
       .where(and(eq(passports.track, 'hemam'), eq(passports.is_hidden, 0)))
-      .orderBy(asc(passports.order_index));
-  } else if (rows.length === 0 && safeTrack === 'general') {
+      .orderBy(asc(passports.order_index), asc(passports.id));
+  }
+
+  let rows = await db
+    .select()
+    .from(passports)
+    .where(and(eq(passports.grade_id, gradeId), eq(passports.track, 'general'), eq(passports.is_hidden, 0)))
+    .orderBy(asc(passports.order_index), asc(passports.id));
+  if (rows.length === 0) {
     const [existingInGrade] = await db
       .select({ id: passports.id })
       .from(passports)
@@ -104,7 +106,7 @@ export async function getPassportsForStudent(gradeId: number, track: string) {
         .select()
         .from(passports)
         .where(and(eq(passports.track, 'general'), eq(passports.is_hidden, 0)))
-        .orderBy(asc(passports.grade_id), asc(passports.order_index));
+        .orderBy(asc(passports.grade_id), asc(passports.order_index), asc(passports.id));
       if (allGeneral.length > 0) {
         const fallbackGradeId = allGeneral[0].grade_id;
         rows = allGeneral.filter((p) => p.grade_id === fallbackGradeId);
