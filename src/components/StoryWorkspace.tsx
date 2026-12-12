@@ -73,6 +73,51 @@ function formatArabicDuration(totalSeconds: number): string {
   return `${minText} و${secs} ثانية`;
 }
 
+function normalizeClientEmbedUrl(rawUrl: string): string {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('/')) return clean;
+  try {
+    const u = new URL(clean);
+    if (u.protocol === 'http:' && !['localhost', '127.0.0.1'].includes(u.hostname)) {
+      u.protocol = 'https:';
+    }
+    const host = u.hostname.toLowerCase();
+    if (host === 'drive.google.com') {
+      const fileMatch = /^\/file\/d\/([^/]+)/.exec(u.pathname);
+      const fileId = fileMatch?.[1] || u.searchParams.get('id');
+      if (fileId) return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
+    }
+    if (host === 'docs.google.com') {
+      const docMatch = /^\/(document|presentation|spreadsheets)\/d\/([^/]+)/.exec(u.pathname);
+      if (docMatch) return `https://docs.google.com/${docMatch[1]}/d/${encodeURIComponent(docMatch[2])}/preview`;
+    }
+    if (host === 'www.youtube.com' || host === 'youtube.com' || host === 'm.youtube.com') {
+      const vId = u.searchParams.get('v');
+      if (u.pathname === '/watch' && vId) return `https://www.youtube.com/embed/${encodeURIComponent(vId)}`;
+      const shortsMatch = /^\/shorts\/([^/?#]+)/.exec(u.pathname);
+      if (shortsMatch) return `https://www.youtube.com/embed/${encodeURIComponent(shortsMatch[1])}`;
+    }
+    if (host === 'youtu.be') {
+      const id = u.pathname.replace(/^\/+/, '').split('/')[0];
+      if (id) return `https://www.youtube.com/embed/${encodeURIComponent(id)}`;
+    }
+    if (host === 'vimeo.com' || host === 'www.vimeo.com') {
+      const vm = /^\/(\d+)/.exec(u.pathname);
+      if (vm) return `https://player.vimeo.com/video/${vm[1]}`;
+    }
+    if ((host === 'www.canva.com' || host === 'canva.com') && u.pathname.includes('/design/')) {
+      if (!u.searchParams.has('embed')) {
+        u.searchParams.set('embed', '');
+        return u.toString().replace(/embed=$/, 'embed');
+      }
+    }
+    return u.toString();
+  } catch {
+    return clean;
+  }
+}
+
 export function StoryWorkspace({
   storyId,
   isPreviewMode = false,
@@ -134,6 +179,9 @@ export function StoryWorkspace({
   // Reading integrity & timer state (shared across real student & preview simulation)
   const [pdfPageCount, setPdfPageCount] = useState<number | null>(null);
   const [requiredReadingSeconds, setRequiredReadingSeconds] = useState<number>(60);
+  const [embedUrl, setEmbedUrl] = useState<string>('');
+  const [embedBlocked, setEmbedBlocked] = useState<boolean>(false);
+  const [forceShowBlockedIframe, setForceShowBlockedIframe] = useState<boolean>(false);
   const [elapsedReadingSeconds, setElapsedReadingSeconds] = useState<number>(0);
   const [visitedParagraphs, setVisitedParagraphs] = useState<number[]>([0]);
   const [listenedToEnd, setListenedToEnd] = useState(false);
@@ -194,6 +242,8 @@ export function StoryWorkspace({
       readingConfig?: {
         pdfPageCount: number | null;
         requiredReadingSeconds: number;
+        embedUrl?: string;
+        embedBlocked?: boolean;
       };
       studentMeta?: CertificateHolderInfo & { default_school_name?: string };
     };
@@ -215,6 +265,14 @@ export function StoryWorkspace({
       const reqSecs = Math.max(8, Number(data.readingConfig?.requiredReadingSeconds || 45));
       setPdfPageCount(pageCnt);
       setRequiredReadingSeconds(reqSecs);
+
+      const fallbackRaw =
+        data.story.story_mode === 'pdf' ? data.story.pdf_url || '' : data.story.interactive_url || '';
+      setEmbedUrl(data.readingConfig?.embedUrl || normalizeClientEmbedUrl(fallbackRaw));
+      setEmbedBlocked(Boolean(data.readingConfig?.embedBlocked));
+      if (!isBackgroundRefresh) {
+        setForceShowBlockedIframe(false);
+      }
 
       if (data.studentMeta) {
         const metaObj = {
@@ -1160,163 +1218,304 @@ export function StoryWorkspace({
               </header>
 
               {isPdfStory ? (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950">
-                    <div className="space-y-1">
-                      <p className="font-semibold">
-                        اقرأ ملف القصة بتأنٍّ لإتقان الإجابة عن الأسئلة والتلخيص؛ تم احتساب الزمن المناسب للمطالعة.
-                      </p>
-                      <p className="text-[11px] font-bold text-rose-800 flex flex-wrap items-center gap-2">
-                        <Clock className="w-3.5 h-3.5 shrink-0" />
-                        {pdfPageCount ? <span>عدد الصفحات: {pdfPageCount} صفحة ·</span> : null}
-                        <span>المدة المقدرة للقراءة: {formatArabicDuration(requiredReadingSeconds)}</span>
-                        {!readDone && remainingExternalSeconds > 0 && (
-                          <span className="font-mono-num px-2 py-0.5 rounded bg-white border border-rose-200">
-                            المتبقي: {formatClock(remainingExternalSeconds)}
-                          </span>
+                (() => {
+                  const activePdfSrc = embedUrl || normalizeClientEmbedUrl(story.pdf_url || '');
+                  const showPdfFrame = !embedBlocked || forceShowBlockedIframe;
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950">
+                        <div className="space-y-1">
+                          <p className="font-semibold">
+                            اقرأ ملف القصة بتأنٍّ لإتقان الإجابة عن الأسئلة والتلخيص؛ تم احتساب الزمن المناسب للمطالعة.
+                          </p>
+                          <p className="text-[11px] font-bold text-rose-800 flex flex-wrap items-center gap-2">
+                            <Clock className="w-3.5 h-3.5 shrink-0" />
+                            {pdfPageCount ? <span>عدد الصفحات: {pdfPageCount} صفحة ·</span> : null}
+                            <span>المدة المقدرة للقراءة: {formatArabicDuration(requiredReadingSeconds)}</span>
+                            {!readDone && remainingExternalSeconds > 0 && (
+                              <span className="font-mono-num px-2 py-0.5 rounded bg-white border border-rose-200">
+                                المتبقي: {formatClock(remainingExternalSeconds)}
+                              </span>
+                            )}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <a
+                            href={story.pdf_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-rose-300 text-rose-900 font-bold rounded-lg hover:bg-rose-100"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>فتح PDF</span>
+                          </a>
+                          <a
+                            href={story.pdf_url}
+                            download
+                            className="inline-flex items-center gap-1 px-3 py-1.5 bg-rose-800 text-white font-bold rounded-lg hover:bg-rose-900"
+                          >
+                            <span>تحميل الملف</span>
+                          </a>
+                        </div>
+                      </div>
+
+                      {showPdfFrame ? (
+                        <div className="space-y-2">
+                          <iframe
+                            src={activePdfSrc}
+                            title={story.title}
+                            referrerPolicy={activePdfSrc.startsWith('/') ? undefined : 'no-referrer'}
+                            className="w-full h-[70vh] min-h-[500px] rounded-xl border border-slate-200 bg-white"
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
+                            <span>إذا لم يظهر الملف داخل الإطار، افتحه عبر زر «فتح PDF» بالأعلى أو استخدم بطاقة الفتح المباشر.</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEmbedBlocked(true);
+                                setForceShowBlockedIframe(false);
+                              }}
+                              className="font-semibold text-rose-800 hover:underline cursor-pointer"
+                            >
+                              إخفاء الإطار وعرض بطاقة الفتح المباشر
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="rounded-2xl border border-rose-200 bg-gradient-to-br from-rose-50 via-white to-amber-50 p-6 sm:p-8 text-center space-y-4">
+                          <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-100 text-rose-800 flex items-center justify-center">
+                            <FileText className="w-6 h-6" />
+                          </div>
+                          <div className="space-y-1.5 max-w-xl mx-auto">
+                            <h3 className="font-display font-bold text-base sm:text-lg text-slate-900">
+                              ملف القصة جاهز للقراءة في نافذة واضحة
+                            </h3>
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              الموقع المستضيف لملف PDF يمنع العرض المضمّن داخل المنصة؛ اضغط على الزر أدناه لقراءة القصة كاملة ثم عد لإكمال الأسئلة والتلخيص.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                            <a
+                              href={story.pdf_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-2 px-5 py-2.5 bg-rose-800 hover:bg-rose-900 text-white text-xs sm:text-sm font-bold rounded-xl"
+                            >
+                              <ExternalLink className="w-4 h-4" />
+                              <span>افتح ملف القصة الآن</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => setForceShowBlockedIframe(true)}
+                              className="px-4 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer"
+                            >
+                              محاولة العرض داخل الصفحة
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {hasTextParagraphs && (
+                        <div className="space-y-3 pt-3 border-t border-current/10">
+                          <p className="text-xs font-bold opacity-75">ملخص أو نص مرفق للقصة:</p>
+                          {paragraphs.map((para, idx) => (
+                            <p key={idx} style={{ fontSize: `${fontSize}px`, lineHeight: 1.9 }}>
+                              {renderParagraphWithVocab(para)}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-3">
+                        {!readDone && remainingExternalSeconds > 0 ? (
+                          <p className="text-xs text-slate-600 flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5 text-amber-700" />
+                            <span>
+                              سيُفتح زر الانتقال للأسئلة تلقائيًا بعد إتمام وقت القراءة المتبقي ({formatClock(remainingExternalSeconds)}).
+                            </span>
+                          </p>
+                        ) : (
+                          <span />
                         )}
-                      </p>
+                        <button
+                          type="button"
+                          disabled={savingProgress || (!readDone && remainingExternalSeconds > 0)}
+                          onClick={() => saveReadingProgress(Math.max(0, totalParagraphs - 1), true)}
+                          className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>
+                            {readDone
+                              ? 'الانتقال إلى الأسئلة'
+                              : remainingExternalSeconds > 0
+                              ? `انتظر ${formatClock(remainingExternalSeconds)} لإتمام القراءة`
+                              : 'أتممت القراءة — انتقل للأسئلة'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <a
-                        href={story.pdf_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-rose-300 text-rose-900 font-bold rounded-lg hover:bg-rose-100"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>فتح PDF</span>
-                      </a>
-                      <a
-                        href={story.pdf_url}
-                        download
-                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-rose-800 text-white font-bold rounded-lg hover:bg-rose-900"
-                      >
-                        <span>تحميل الملف</span>
-                      </a>
-                    </div>
-                  </div>
-
-                  <iframe
-                    src={story.pdf_url}
-                    title={story.title}
-                    className="w-full h-[70vh] min-h-[500px] rounded-xl border border-slate-200 bg-white"
-                  />
-
-                  {hasTextParagraphs && (
-                    <div className="space-y-3 pt-3 border-t border-current/10">
-                      <p className="text-xs font-bold opacity-75">ملخص أو نص مرفق للقصة:</p>
-                      {paragraphs.map((para, idx) => (
-                        <p key={idx} style={{ fontSize: `${fontSize}px`, lineHeight: 1.9 }}>
-                          {renderParagraphWithVocab(para)}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-3">
-                    {!readDone && remainingExternalSeconds > 0 ? (
-                      <p className="text-xs text-slate-600 flex items-center gap-1.5">
-                        <Clock className="w-3.5 h-3.5 text-amber-700" />
-                        <span>
-                          سيُفتح زر الانتقال للأسئلة تلقائيًا بعد إتمام وقت القراءة المتبقي ({formatClock(remainingExternalSeconds)}).
-                        </span>
-                      </p>
-                    ) : (
-                      <span />
-                    )}
-                    <button
-                      type="button"
-                      disabled={savingProgress || (!readDone && remainingExternalSeconds > 0)}
-                      onClick={() => saveReadingProgress(Math.max(0, totalParagraphs - 1), true)}
-                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>
-                        {readDone
-                          ? 'الانتقال إلى الأسئلة'
-                          : remainingExternalSeconds > 0
-                          ? `انتظر ${formatClock(remainingExternalSeconds)} لإتمام القراءة`
-                          : 'أتممت القراءة — انتقل للأسئلة'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
+                  );
+                })()
               ) : isInteractiveLinkStory ? (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-950">
-                    <div className="space-y-1">
-                      <p className="font-semibold">
-                        اقرأ القصة التفاعلية كاملة بتأنٍّ؛ إذا لم يظهر الموقع داخل الإطار افتحه في نافذة مستقلة ثم عد لاستكمال التحدي الفكري.
-                      </p>
-                      <p className="text-[11px] font-bold text-sky-800 flex flex-wrap items-center gap-2">
-                        <Clock className="w-3.5 h-3.5 shrink-0" />
-                        <span>المدة المقدرة للمطالعة: {formatArabicDuration(requiredReadingSeconds)}</span>
-                        {!readDone && remainingExternalSeconds > 0 && (
-                          <span className="font-mono-num px-2 py-0.5 rounded bg-white border border-sky-200">
-                            المتبقي: {formatClock(remainingExternalSeconds)}
-                          </span>
+                (() => {
+                  const activeInteractiveSrc = embedUrl || normalizeClientEmbedUrl(story.interactive_url || '');
+                  const showInteractiveFrame = !embedBlocked || forceShowBlockedIframe;
+                  return (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-950">
+                        <div className="space-y-1">
+                          <p className="font-semibold">
+                            {showInteractiveFrame
+                              ? 'اقرأ القصة التفاعلية كاملة بتأنٍّ؛ وإذا منع الموقع العرض داخل الإطار افتحها في نافذة مستقلة ثم عد لاستكمال التحدي الفكري.'
+                              : 'افتح القصة التفاعلية للقراءة والاستماع في نافذة واضحة، أو اقرأ النص المرفق واستمع إليه مباشرة أدناه.'}
+                          </p>
+                          <p className="text-[11px] font-bold text-sky-800 flex flex-wrap items-center gap-2">
+                            <Clock className="w-3.5 h-3.5 shrink-0" />
+                            <span>المدة المقدرة للمطالعة: {formatArabicDuration(requiredReadingSeconds)}</span>
+                            {!readDone && remainingExternalSeconds > 0 && (
+                              <span className="font-mono-num px-2 py-0.5 rounded bg-white border border-sky-200">
+                                المتبقي: {formatClock(remainingExternalSeconds)}
+                              </span>
+                            )}
+                          </p>
+                        </div>
+                        <a
+                          href={story.interactive_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-sky-800 hover:bg-sky-900 text-white font-bold rounded-lg shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>فتح القصة التفاعلية في نافذة مستقلة</span>
+                        </a>
+                      </div>
+
+                      {!showInteractiveFrame && hasTextParagraphs && (
+                        <div className="space-y-3 p-5 rounded-xl bg-white/80 border border-current/10">
+                          <div className="flex items-center justify-between gap-2 pb-2 border-b border-current/10">
+                            <p className="text-xs font-bold text-emerald-900">نص القصة للقراءة والاستماع:</p>
+                            {canUseSpeech && (
+                              <button
+                                type="button"
+                                onClick={handleToggleSpeech}
+                                className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-lg border cursor-pointer ${
+                                  isSpeaking
+                                    ? 'bg-sky-800 border-sky-900 text-white'
+                                    : 'bg-sky-50 border-sky-200 text-sky-950 hover:bg-sky-100'
+                                }`}
+                              >
+                                {isSpeaking ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                                <span>{isSpeaking ? 'إيقاف الصوت' : 'استمع الآن'}</span>
+                              </button>
+                            )}
+                          </div>
+                          {paragraphs.map((para, idx) => (
+                            <p key={idx} style={{ fontSize: `${fontSize}px`, lineHeight: 1.9 }}>
+                              {renderParagraphWithVocab(para)}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+
+                      {showInteractiveFrame ? (
+                        <div className="space-y-2">
+                          <iframe
+                            src={activeInteractiveSrc}
+                            title={story.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-[70vh] min-h-[520px] rounded-xl border border-slate-200 bg-white"
+                            allowFullScreen
+                            allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
+                            <span>إذا ظهر مربع رمادي أو تعذر عرض الموقع داخل الصفحة، اضغط على زر «فتح القصة التفاعلية في نافذة مستقلة» بالأعلى.</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEmbedBlocked(true);
+                                setForceShowBlockedIframe(false);
+                              }}
+                              className="font-semibold text-sky-800 hover:underline cursor-pointer"
+                            >
+                              إخفاء الإطار وعرض بطاقة الفتح المباشر
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="rounded-2xl border border-sky-200 bg-gradient-to-br from-sky-50 via-white to-emerald-50 p-6 sm:p-8 text-center space-y-4">
+                          <div className="w-12 h-12 mx-auto rounded-2xl bg-sky-100 text-sky-800 flex items-center justify-center">
+                            <Globe className="w-6 h-6" />
+                          </div>
+                          <div className="space-y-1.5 max-w-xl mx-auto">
+                            <h3 className="font-display font-bold text-base sm:text-lg text-slate-900">
+                              افتح القصة التفاعلية للقراءة والاستماع
+                            </h3>
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              الموقع المستضيف لهذه القصة لا يسمح بعرضه داخل إطار مضمّن؛ اضغط على الزر أدناه لفتح القصة كاملة بالصوت والصورة في نافذة جديدة، ثم عد لإتمام الأسئلة والتلخيص.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                            <a
+                              href={story.interactive_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-800 hover:bg-emerald-900 text-white text-xs sm:text-sm font-bold rounded-xl"
+                            >
+                              <ExternalLink className="w-4 h-4" />
+                              <span>افتح القصة الآن للقراءة والاستماع</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => setForceShowBlockedIframe(true)}
+                              className="px-4 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer"
+                            >
+                              محاولة العرض داخل الإطار
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {showInteractiveFrame && hasTextParagraphs && (
+                        <div className="space-y-3 pt-3 border-t border-current/10">
+                          <p className="text-xs font-bold opacity-75">نص إرشادي مرفق للقصة:</p>
+                          {paragraphs.map((para, idx) => (
+                            <p key={idx} style={{ fontSize: `${fontSize}px`, lineHeight: 1.9 }}>
+                              {renderParagraphWithVocab(para)}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-3">
+                        {!readDone && remainingExternalSeconds > 0 ? (
+                          <p className="text-xs text-slate-600 flex items-center gap-1.5">
+                            <Clock className="w-3.5 h-3.5 text-amber-700" />
+                            <span>
+                              سيُفتح زر الانتقال للأسئلة بعد إتمام وقت القراءة المتبقي ({formatClock(remainingExternalSeconds)}).
+                            </span>
+                          </p>
+                        ) : (
+                          <span />
                         )}
-                      </p>
+                        <button
+                          type="button"
+                          disabled={savingProgress || (!readDone && remainingExternalSeconds > 0)}
+                          onClick={() => saveReadingProgress(Math.max(0, totalParagraphs - 1), true)}
+                          className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>
+                            {readDone
+                              ? 'الانتقال إلى الأسئلة'
+                              : remainingExternalSeconds > 0
+                              ? `انتظر ${formatClock(remainingExternalSeconds)} لإتمام القراءة`
+                              : 'أتممت القراءة — انتقل للأسئلة'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
-                    <a
-                      href={story.interactive_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-sky-800 hover:bg-sky-900 text-white font-bold rounded-lg shrink-0"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>فتح القصة التفاعلية في نافذة مستقلة</span>
-                    </a>
-                  </div>
-
-                  <iframe
-                    src={story.interactive_url}
-                    title={story.title}
-                    className="w-full h-[70vh] min-h-[520px] rounded-xl border border-slate-200 bg-white"
-                    allowFullScreen
-                    allow="autoplay; fullscreen"
-                  />
-
-                  {hasTextParagraphs && (
-                    <div className="space-y-3 pt-3 border-t border-current/10">
-                      <p className="text-xs font-bold opacity-75">نص إرشادي مرفق للقصة:</p>
-                      {paragraphs.map((para, idx) => (
-                        <p key={idx} style={{ fontSize: `${fontSize}px`, lineHeight: 1.9 }}>
-                          {renderParagraphWithVocab(para)}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-3">
-                    {!readDone && remainingExternalSeconds > 0 ? (
-                      <p className="text-xs text-slate-600 flex items-center gap-1.5">
-                        <Clock className="w-3.5 h-3.5 text-amber-700" />
-                        <span>
-                          سيُفتح زر الانتقال للأسئلة بعد إتمام وقت القراءة المتبقي ({formatClock(remainingExternalSeconds)}).
-                        </span>
-                      </p>
-                    ) : (
-                      <span />
-                    )}
-                    <button
-                      type="button"
-                      disabled={savingProgress || (!readDone && remainingExternalSeconds > 0)}
-                      onClick={() => saveReadingProgress(Math.max(0, totalParagraphs - 1), true)}
-                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>
-                        {readDone
-                          ? 'الانتقال إلى الأسئلة'
-                          : remainingExternalSeconds > 0
-                          ? `انتظر ${formatClock(remainingExternalSeconds)} لإتمام القراءة`
-                          : 'أتممت القراءة — انتقل للأسئلة'}
-                      </span>
-                    </button>
-                  </div>
-                </div>
+                  );
+                })()
               ) : viewMode === 'paged' ? (
                 <div className="space-y-6">
                   <p className="text-xs opacity-60 font-mono-num">

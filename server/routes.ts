@@ -125,6 +125,205 @@ function normalizeRemotePdfFetchUrl(pdfUrl: string): string {
   return pdfUrl;
 }
 
+function normalizeExternalEmbedUrl(rawUrl: string): string {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('/')) return clean;
+  try {
+    const u = new URL(clean);
+    if (u.protocol === 'http:' && !['localhost', '127.0.0.1'].includes(u.hostname)) {
+      u.protocol = 'https:';
+    }
+    const host = u.hostname.toLowerCase();
+
+    // Google Drive file view/edit/open/uc -> /preview
+    if (host === 'drive.google.com') {
+      const fileMatch = /^\/file\/d\/([^/]+)/.exec(u.pathname);
+      const idParam = u.searchParams.get('id');
+      const fileId = fileMatch?.[1] || idParam;
+      if (fileId) {
+        return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/preview`;
+      }
+    }
+
+    // Google Docs / Presentations / Spreadsheets -> /preview
+    if (host === 'docs.google.com') {
+      const docMatch = /^\/(document|presentation|spreadsheets)\/d\/([^/]+)/.exec(u.pathname);
+      if (docMatch) {
+        return `https://docs.google.com/${docMatch[1]}/d/${encodeURIComponent(docMatch[2])}/preview`;
+      }
+    }
+
+    // YouTube watch / youtu.be / shorts -> /embed/
+    if (host === 'www.youtube.com' || host === 'youtube.com' || host === 'm.youtube.com') {
+      const vId = u.searchParams.get('v');
+      if (u.pathname === '/watch' && vId) {
+        return `https://www.youtube.com/embed/${encodeURIComponent(vId)}`;
+      }
+      const shortsMatch = /^\/shorts\/([^/?#]+)/.exec(u.pathname);
+      if (shortsMatch) {
+        return `https://www.youtube.com/embed/${encodeURIComponent(shortsMatch[1])}`;
+      }
+    }
+    if (host === 'youtu.be') {
+      const id = u.pathname.replace(/^\/+/, '').split('/')[0];
+      if (id) {
+        return `https://www.youtube.com/embed/${encodeURIComponent(id)}`;
+      }
+    }
+
+    // Vimeo -> player.vimeo.com
+    if (host === 'vimeo.com' || host === 'www.vimeo.com') {
+      const vm = /^\/(\d+)/.exec(u.pathname);
+      if (vm) {
+        return `https://player.vimeo.com/video/${vm[1]}`;
+      }
+    }
+
+    // Canva design view -> append ?embed
+    if ((host === 'www.canva.com' || host === 'canva.com') && u.pathname.includes('/design/')) {
+      if (!u.searchParams.has('embed')) {
+        u.searchParams.set('embed', '');
+        return u.toString().replace(/embed=$/, 'embed');
+      }
+    }
+
+    return u.toString();
+  } catch {
+    return clean;
+  }
+}
+
+function isSafePublicExternalUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    if (
+      h === 'localhost' ||
+      h === '::1' ||
+      h === '[::1]' ||
+      /^127\./.test(h) ||
+      /^10\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^169\.254\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      h.endsWith('.local') ||
+      h.endsWith('.internal')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const embedCheckCache = new Map<string, { embedBlocked: boolean; isPdfContent: boolean; cachedAt: number }>();
+
+async function inspectUrlFrameability(
+  targetUrl: string
+): Promise<{ embedBlocked: boolean; isPdfContent: boolean }> {
+  const clean = (targetUrl || '').trim();
+  if (!clean || clean.startsWith('/')) {
+    return { embedBlocked: false, isPdfContent: clean.toLowerCase().endsWith('.pdf') };
+  }
+  try {
+    const host = new URL(clean).hostname.toLowerCase();
+    if (
+      host === 'drive.google.com' ||
+      host === 'docs.google.com' ||
+      host === 'www.youtube.com' ||
+      host === 'player.vimeo.com'
+    ) {
+      return { embedBlocked: false, isPdfContent: false };
+    }
+  } catch {
+    return { embedBlocked: true, isPdfContent: false };
+  }
+
+  if (!isSafePublicExternalUrl(clean)) {
+    return { embedBlocked: true, isPdfContent: false };
+  }
+
+  const cached = embedCheckCache.get(clean);
+  const now = Date.now();
+  if (cached && now - cached.cachedAt < 15 * 60_000) {
+    return { embedBlocked: cached.embedBlocked, isPdfContent: cached.isPdfContent };
+  }
+
+  let embedBlocked = false;
+  let isPdfContent = clean.toLowerCase().includes('.pdf');
+  try {
+    const resp = await fetch(clean, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(1800),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/pdf,*/*;q=0.8',
+      },
+    });
+    const xfo = (resp.headers.get('x-frame-options') || '').toLowerCase();
+    const csp = (resp.headers.get('content-security-policy') || '').toLowerCase();
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('application/pdf')) {
+      isPdfContent = true;
+    }
+
+    if (xfo.includes('deny') || xfo.includes('sameorigin')) {
+      embedBlocked = true;
+    } else if (csp.includes('frame-ancestors')) {
+      const faMatch = /frame-ancestors\s+([^;]+)/.exec(csp);
+      const policy = (faMatch?.[1] || '').trim();
+      if (policy && !policy.includes('*') && !policy.includes('https:') && !policy.includes('http:')) {
+        embedBlocked = true;
+      }
+    }
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // Ignore stream cancel errors
+    }
+  } catch {
+    // Do not force-block on transient server fetch timeout; let browser try direct embed
+    embedBlocked = false;
+  }
+
+  embedCheckCache.set(clean, { embedBlocked, isPdfContent, cachedAt: now });
+  return { embedBlocked, isPdfContent };
+}
+
+async function resolveStoryMediaConfig(story: {
+  id: number;
+  story_mode?: string | null;
+  pdf_url?: string | null;
+  interactive_url?: string | null;
+}): Promise<{ embedUrl: string; embedBlocked: boolean }> {
+  if (story.story_mode === 'pdf' && story.pdf_url) {
+    const raw = story.pdf_url.trim();
+    if (raw.startsWith('/api/uploads/')) {
+      return { embedUrl: raw, embedBlocked: false };
+    }
+    const normalized = normalizeExternalEmbedUrl(raw);
+    if (normalized.includes('drive.google.com/file/d/') && normalized.endsWith('/preview')) {
+      return { embedUrl: normalized, embedBlocked: false };
+    }
+    const inspected = await inspectUrlFrameability(normalized);
+    if (inspected.embedBlocked && inspected.isPdfContent) {
+      return { embedUrl: `/api/public/story-pdf/${story.id}`, embedBlocked: false };
+    }
+    return { embedUrl: normalized, embedBlocked: inspected.embedBlocked };
+  }
+  if (story.story_mode === 'interactive_link' && story.interactive_url) {
+    const normalized = normalizeExternalEmbedUrl(story.interactive_url);
+    const inspected = await inspectUrlFrameability(normalized);
+    return { embedUrl: normalized, embedBlocked: inspected.embedBlocked };
+  }
+  return { embedUrl: '', embedBlocked: false };
+}
+
 async function resolvePdfPageCount(pdfUrl?: string | null): Promise<number | null> {
   const cleanUrl = (pdfUrl || '').trim();
   if (!cleanUrl) return null;
@@ -159,16 +358,18 @@ async function resolvePdfPageCount(pdfUrl?: string | null): Promise<number | nul
       }
     } else if (/^https?:\/\//i.test(cleanUrl)) {
       const fetchUrl = normalizeRemotePdfFetchUrl(cleanUrl);
-      const resp = await fetch(fetchUrl, {
-        signal: AbortSignal.timeout(2500),
-        headers: { Accept: 'application/pdf,*/*' },
-      });
-      if (resp.ok) {
-        const contentLen = Number(resp.headers.get('content-length') || 0);
-        if (!contentLen || contentLen <= 15 * 1024 * 1024) {
-          const arrBuf = await resp.arrayBuffer();
-          if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 15 * 1024 * 1024) {
-            pageCount = extractPdfPageCount(Buffer.from(arrBuf));
+      if (isSafePublicExternalUrl(fetchUrl)) {
+        const resp = await fetch(fetchUrl, {
+          signal: AbortSignal.timeout(2500),
+          headers: { Accept: 'application/pdf,*/*' },
+        });
+        if (resp.ok) {
+          const contentLen = Number(resp.headers.get('content-length') || 0);
+          if (!contentLen || contentLen <= 15 * 1024 * 1024) {
+            const arrBuf = await resp.arrayBuffer();
+            if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 15 * 1024 * 1024) {
+              pageCount = extractPdfPageCount(Buffer.from(arrBuf));
+            }
           }
         }
       }
@@ -676,6 +877,58 @@ export function createApiRouter(): Router {
       }
 
       return res.status(404).json({ error: 'الملف غير موجود.' });
+    })
+  );
+
+  // Same-origin inline PDF stream fallback for published external PDF links that block iframes
+  router.get(
+    '/public/story-pdf/:storyId',
+    asyncHandler(async (req, res) => {
+      const storyId = Number(req.params.storyId);
+      if (!Number.isInteger(storyId) || storyId <= 0) {
+        return res.status(400).json({ error: 'معرف القصة غير صالح.' });
+      }
+      const [story] = await db
+        .select({
+          id: stories.id,
+          story_mode: stories.story_mode,
+          pdf_url: stories.pdf_url,
+          status: stories.status,
+        })
+        .from(stories)
+        .where(and(eq(stories.id, storyId), eq(stories.status, 'published')))
+        .limit(1);
+
+      if (!story || story.story_mode !== 'pdf' || !story.pdf_url) {
+        return res.status(404).json({ error: 'ملف القصة غير موجود.' });
+      }
+      const fetchUrl = normalizeRemotePdfFetchUrl(story.pdf_url.trim());
+      if (!isSafePublicExternalUrl(fetchUrl)) {
+        return res.status(400).json({ error: 'رابط الملف غير مدعوم.' });
+      }
+      const resp = await fetch(fetchUrl, {
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'application/pdf,*/*',
+        },
+      });
+      if (!resp.ok) {
+        return res.status(502).json({ error: 'تعذر جلب ملف PDF.' });
+      }
+      const arrBuf = await resp.arrayBuffer();
+      if (arrBuf.byteLength === 0 || arrBuf.byteLength > 15 * 1024 * 1024) {
+        return res.status(413).json({ error: 'حجم الملف غير مناسب للعرض المباشر.' });
+      }
+      const buf = Buffer.from(arrBuf);
+      if (!buf.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
+        return res.status(415).json({ error: 'الرابط لا يشير إلى ملف PDF مباشر.' });
+      }
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'inline');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      return res.send(buf);
     })
   );
 
@@ -1992,8 +2245,10 @@ export function createApiRouter(): Router {
         }));
 
         const parsedParagraphs = parseJsonSafe<string[]>(story.paragraphs, []);
-        const pdfPageCount =
-          story.story_mode === 'pdf' && story.pdf_url ? await resolvePdfPageCount(story.pdf_url) : null;
+        const [pdfPageCount, mediaEmbed] = await Promise.all([
+          story.story_mode === 'pdf' && story.pdf_url ? resolvePdfPageCount(story.pdf_url) : Promise.resolve(null),
+          resolveStoryMediaConfig(story),
+        ]);
         const requiredReadingSeconds = computeRequiredReadingSeconds(
           {
             story_mode: story.story_mode,
@@ -2036,6 +2291,8 @@ export function createApiRouter(): Router {
           readingConfig: {
             pdfPageCount,
             requiredReadingSeconds,
+            embedUrl: mediaEmbed.embedUrl,
+            embedBlocked: mediaEmbed.embedBlocked,
           },
           studentMeta: {
             full_name: `معاينة صفحة الطالب (${previewActor})`,
@@ -2155,8 +2412,10 @@ export function createApiRouter(): Router {
       });
 
       const parsedParagraphs = parseJsonSafe<string[]>(story.paragraphs, []);
-      const pdfPageCount =
-        story.story_mode === 'pdf' && story.pdf_url ? await resolvePdfPageCount(story.pdf_url) : null;
+      const [pdfPageCount, mediaEmbed] = await Promise.all([
+        story.story_mode === 'pdf' && story.pdf_url ? resolvePdfPageCount(story.pdf_url) : Promise.resolve(null),
+        resolveStoryMediaConfig(story),
+      ]);
       const requiredReadingSeconds = computeRequiredReadingSeconds(
         {
           story_mode: story.story_mode,
@@ -2204,6 +2463,8 @@ export function createApiRouter(): Router {
         readingConfig: {
           pdfPageCount,
           requiredReadingSeconds,
+          embedUrl: mediaEmbed.embedUrl,
+          embedBlocked: mediaEmbed.embedBlocked,
         },
         studentMeta: studentMeta
           ? {
