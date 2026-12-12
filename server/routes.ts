@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { and, asc, desc, eq, gte, inArray, isNotNull, lte, ne, sql } from 'drizzle-orm';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import { db } from '../src/db/index.ts';
@@ -39,6 +40,8 @@ import {
   checkAndAwardAchievements,
   getPassportsForStudent,
   getSettings,
+  invalidateContentCache,
+  invalidateSettingsCache,
   isPassportAccessibleToStudent,
   parseJsonSafe,
 } from './helpers.js';
@@ -52,6 +55,156 @@ import {
 } from './integrations.js';
 
 const legacyUploadsDir = path.resolve(process.cwd(), 'data', 'uploads');
+
+const pdfPageCountCache = new Map<string, { count: number | null; cachedAt: number }>();
+
+function scanPdfTextForPages(text: string): { maxPagesCount: number | null; pageLeaves: number } {
+  let maxPagesCount: number | null = null;
+  const pagesTypeRe = /\/Type\s*\/Pages\b/g;
+  let match: RegExpExecArray | null;
+  while ((match = pagesTypeRe.exec(text)) !== null) {
+    const start = Math.max(0, match.index - 260);
+    const end = Math.min(text.length, match.index + 340);
+    const snippet = text.slice(start, end);
+    const countMatch = /\/Count\s+(\d+)/.exec(snippet);
+    if (countMatch) {
+      const n = Number(countMatch[1]);
+      if (Number.isFinite(n) && n > 0 && n <= 2000) {
+        maxPagesCount = maxPagesCount === null ? n : Math.max(maxPagesCount, n);
+      }
+    }
+  }
+  const pageLeaves = (text.match(/\/Type\s*\/Page(?![a-zA-Z0-9_])/g) || []).length;
+  return { maxPagesCount, pageLeaves };
+}
+
+function extractPdfPageCount(buf: Buffer): number | null {
+  if (!buf || buf.length < 32) return null;
+  if (!buf.subarray(0, Math.min(buf.length, 1024)).toString('latin1').includes('%PDF-')) {
+    return null;
+  }
+  const raw = buf.toString('latin1');
+  const direct = scanPdfTextForPages(raw);
+  if (direct.maxPagesCount && direct.maxPagesCount > 0) {
+    return direct.maxPagesCount;
+  }
+
+  let bestPagesCount = direct.maxPagesCount;
+  let totalLeaves = direct.pageLeaves;
+  const streamRe = /stream\r?\n([\s\S]*?)\r?\n?endstream/g;
+  let streamMatch: RegExpExecArray | null;
+  let inspectedStreams = 0;
+
+  while ((streamMatch = streamRe.exec(raw)) !== null && inspectedStreams < 250) {
+    const body = streamMatch[1];
+    if (!body || body.length < 8 || body.length > 1_500_000) continue;
+    inspectedStreams++;
+    try {
+      const inflated = zlib.inflateSync(Buffer.from(body, 'latin1')).toString('latin1');
+      const res = scanPdfTextForPages(inflated);
+      if (res.maxPagesCount && res.maxPagesCount > 0) {
+        bestPagesCount = bestPagesCount === null ? res.maxPagesCount : Math.max(bestPagesCount, res.maxPagesCount);
+      }
+      totalLeaves += res.pageLeaves;
+    } catch {
+      // Ignore non-FlateDecode or binary image streams
+    }
+  }
+
+  if (bestPagesCount && bestPagesCount > 0) return bestPagesCount;
+  if (totalLeaves > 0 && totalLeaves <= 2000) return totalLeaves;
+  return null;
+}
+
+function normalizeRemotePdfFetchUrl(pdfUrl: string): string {
+  const driveMatch = /^https?:\/\/drive\.google\.com\/file\/d\/([^/?#]+)/i.exec(pdfUrl) ||
+    /^https?:\/\/drive\.google\.com\/open\?[^#]*id=([^&#]+)/i.exec(pdfUrl);
+  if (driveMatch?.[1]) {
+    return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(driveMatch[1])}`;
+  }
+  return pdfUrl;
+}
+
+async function resolvePdfPageCount(pdfUrl?: string | null): Promise<number | null> {
+  const cleanUrl = (pdfUrl || '').trim();
+  if (!cleanUrl) return null;
+
+  const cached = pdfPageCountCache.get(cleanUrl);
+  const now = Date.now();
+  if (cached) {
+    const ttl = cached.count !== null ? 30 * 60_000 : 5 * 60_000;
+    if (now - cached.cachedAt < ttl) {
+      return cached.count;
+    }
+  }
+
+  let pageCount: number | null = null;
+  try {
+    if (cleanUrl.startsWith('/api/uploads/')) {
+      const filename = cleanUrl.slice('/api/uploads/'.length).split('?')[0];
+      if (/^[a-zA-Z0-9_-]+\.pdf$/i.test(filename)) {
+        const [fileRow] = await db
+          .select({ data_base64: uploadedFiles.data_base64 })
+          .from(uploadedFiles)
+          .where(eq(uploadedFiles.filename, filename))
+          .limit(1);
+        if (fileRow?.data_base64) {
+          pageCount = extractPdfPageCount(Buffer.from(fileRow.data_base64, 'base64'));
+        } else {
+          const resolved = path.resolve(legacyUploadsDir, filename);
+          if (resolved.startsWith(legacyUploadsDir + path.sep) && fs.existsSync(resolved)) {
+            pageCount = extractPdfPageCount(fs.readFileSync(resolved));
+          }
+        }
+      }
+    } else if (/^https?:\/\//i.test(cleanUrl)) {
+      const fetchUrl = normalizeRemotePdfFetchUrl(cleanUrl);
+      const resp = await fetch(fetchUrl, {
+        signal: AbortSignal.timeout(2500),
+        headers: { Accept: 'application/pdf,*/*' },
+      });
+      if (resp.ok) {
+        const contentLen = Number(resp.headers.get('content-length') || 0);
+        if (!contentLen || contentLen <= 15 * 1024 * 1024) {
+          const arrBuf = await resp.arrayBuffer();
+          if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 15 * 1024 * 1024) {
+            pageCount = extractPdfPageCount(Buffer.from(arrBuf));
+          }
+        }
+      }
+    }
+  } catch {
+    pageCount = null;
+  }
+
+  pdfPageCountCache.set(cleanUrl, { count: pageCount, cachedAt: now });
+  return pageCount;
+}
+
+function computeRequiredReadingSeconds(
+  story: { story_mode?: string | null; estimated_minutes?: number | null; paragraphs?: string[] },
+  track: string,
+  pdfPageCount: number | null
+): number {
+  const isHemam = track === 'hemam';
+  const estMins = Math.max(1, Number(story.estimated_minutes || 3));
+  if (story.story_mode === 'pdf') {
+    if (pdfPageCount && pdfPageCount > 0) {
+      const perPage = isHemam ? 18 : 22;
+      return Math.max(30, Math.min(pdfPageCount * perPage, 600));
+    }
+    return Math.max(60, Math.min(estMins * (isHemam ? 30 : 40), 360));
+  }
+  if (story.story_mode === 'interactive_link') {
+    return Math.max(45, Math.min(estMins * (isHemam ? 25 : 35), 300));
+  }
+  const wordCount = (story.paragraphs || [])
+    .join(' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+  return Math.max(8, Math.min(Math.ceil(wordCount / 4), 45));
+}
 
 function asyncHandler(
   fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<unknown>
@@ -213,6 +366,43 @@ function ensureRight4PinsMigrated(): Promise<void> {
   return pinMigrationPromise;
 }
 
+let participantSyncPromise: Promise<void> | null = null;
+function ensureAutoParticipantsSynced(): Promise<void> {
+  if (!participantSyncPromise) {
+    participantSyncPromise = db
+      .update(students)
+      .set({ is_participant: 1 })
+      .where(
+        and(
+          eq(students.is_participant, 0),
+          sql`(
+            (${students.is_external} = 1 AND coalesce(${students.access_code}, '') <> '')
+            OR (
+              ${students.is_external} = 0
+              AND (
+                ${students.last_active_at} > ${students.created_at} + interval '10 seconds'
+                OR EXISTS (SELECT 1 FROM student_story_progress p WHERE p.student_id = ${students.id})
+                OR EXISTS (SELECT 1 FROM student_answers a WHERE a.student_id = ${students.id})
+                OR EXISTS (SELECT 1 FROM summaries sm WHERE sm.student_id = ${students.id})
+              )
+            )
+          )`
+        )
+      )
+      .then(() => undefined)
+      .catch(() => {
+        participantSyncPromise = null;
+      });
+  }
+  return participantSyncPromise;
+}
+
+function matchesSchoolFilter(isExternal: number | boolean | null | undefined, schoolFilter?: string): boolean {
+  if (schoolFilter === 'sadara') return !Boolean(isExternal);
+  if (schoolFilter === 'external') return Boolean(isExternal);
+  return true;
+}
+
 const authFailures = new Map<string, { count: number; resetAt: number }>();
 
 function checkAuthThrottle(key: string, maxAttempts = 15, windowMs = 5 * 60 * 1000): boolean {
@@ -312,7 +502,8 @@ export function createApiRouter(): Router {
   router.use(async (_req, res, next) => {
     try {
       await ensureDatabaseSeeded();
-      await ensureRight4PinsMigrated();
+      void ensureRight4PinsMigrated();
+      void ensureAutoParticipantsSynced();
       next();
     } catch (err) {
       console.error('Database seed/connection error:', err);
@@ -725,6 +916,7 @@ export function createApiRouter(): Router {
           is_external: externalFlag ? 1 : 0,
           access_code: accessCode,
           track: cleanTrack,
+          is_participant: 1,
         })
         .returning({ id: students.id });
 
@@ -742,6 +934,7 @@ export function createApiRouter(): Router {
         studentNumber: cleanNumber || null,
         accessCode,
         track: cleanTrack as 'general' | 'hemam',
+        isParticipant: true,
       };
       const token = await createSession(user);
       triggerAutoExternalSync('student_registered');
@@ -826,7 +1019,10 @@ export function createApiRouter(): Router {
 
       clearAuthFailures(throttleKey);
       const settings = await getSettings();
-      await db.update(students).set({ last_active_at: new Date() }).where(eq(students.id, student.id));
+      await db
+        .update(students)
+        .set({ last_active_at: new Date(), is_participant: 1 })
+        .where(eq(students.id, student.id));
 
       const user = {
         role: 'student' as const,
@@ -840,6 +1036,7 @@ export function createApiRouter(): Router {
         studentNumber: student.student_number,
         accessCode: student.access_code,
         track: (student.track === 'hemam' ? 'hemam' : 'general') as 'general' | 'hemam',
+        isParticipant: true,
       };
       const token = await createSession(user);
       res.json({ token, user });
@@ -890,7 +1087,10 @@ export function createApiRouter(): Router {
 
       clearAuthFailures(throttleKey);
       const settings = await getSettings();
-      await db.update(students).set({ last_active_at: new Date() }).where(eq(students.id, student.id));
+      await db
+        .update(students)
+        .set({ last_active_at: new Date(), is_participant: 1 })
+        .where(eq(students.id, student.id));
 
       const user = {
         role: 'student' as const,
@@ -904,6 +1104,7 @@ export function createApiRouter(): Router {
         studentNumber: student.student_number,
         accessCode: student.access_code,
         track: (student.track === 'hemam' ? 'hemam' : 'general') as 'general' | 'hemam',
+        isParticipant: true,
       };
       const token = await createSession(user);
       res.json({ token, user });
@@ -995,10 +1196,13 @@ export function createApiRouter(): Router {
         activeCode = await generateStudentAccessCode();
         await db
           .update(students)
-          .set({ access_code: activeCode, last_active_at: new Date() })
+          .set({ access_code: activeCode, last_active_at: new Date(), is_participant: 1 })
           .where(eq(students.id, matched.id));
       } else {
-        await db.update(students).set({ last_active_at: new Date() }).where(eq(students.id, matched.id));
+        await db
+          .update(students)
+          .set({ last_active_at: new Date(), is_participant: 1 })
+          .where(eq(students.id, matched.id));
       }
 
       const settings = await getSettings();
@@ -1016,6 +1220,7 @@ export function createApiRouter(): Router {
         studentNumber: matched.student_number,
         accessCode: activeCode,
         track: (matched.track === 'hemam' ? 'hemam' : 'general') as 'general' | 'hemam',
+        isParticipant: true,
       };
       const token = await createSession(user);
       triggerAutoExternalSync('student_code_recovered');
@@ -1086,7 +1291,10 @@ export function createApiRouter(): Router {
 
       clearAuthFailures(throttleKey);
       const settings = await getSettings();
-      await db.update(students).set({ last_active_at: new Date() }).where(eq(students.id, student.id));
+      await db
+        .update(students)
+        .set({ last_active_at: new Date(), is_participant: 1 })
+        .where(eq(students.id, student.id));
 
       const user = {
         role: 'student' as const,
@@ -1100,6 +1308,7 @@ export function createApiRouter(): Router {
         studentNumber: student.student_number,
         accessCode: student.access_code,
         track: (student.track === 'hemam' ? 'hemam' : 'general') as 'general' | 'hemam',
+        isParticipant: true,
       };
       const token = await createSession(user);
       res.json({ token, user });
@@ -1321,6 +1530,7 @@ export function createApiRouter(): Router {
           section: students.section,
           student_number: students.student_number,
           school_name: students.school_name,
+          parent_phone: students.parent_phone,
           is_external: students.is_external,
           access_code: students.access_code,
           track: students.track,
@@ -1336,15 +1546,12 @@ export function createApiRouter(): Router {
 
       if (!student) return res.status(404).json({ error: 'الطالب غير موجود.' });
 
-      await checkAndAwardAchievements(studentId);
-
       const [
         studentPassports,
         recentRows,
         [completedRow],
         [vocabRow],
         [badgesRow],
-        updatedStudentRows,
         certRows,
         settings,
       ] = await Promise.all([
@@ -1377,26 +1584,6 @@ export function createApiRouter(): Router {
           .where(and(eq(studentStoryProgress.student_id, studentId), eq(studentStoryProgress.status, 'completed'))),
         db.select({ c: sql<number>`count(*)::int` }).from(vocabulary).where(eq(vocabulary.student_id, studentId)),
         db.select({ c: sql<number>`count(*)::int` }).from(studentBadges).where(eq(studentBadges.student_id, studentId)),
-        db
-          .select({
-            id: students.id,
-            full_name: students.full_name,
-            grade_id: students.grade_id,
-            section: students.section,
-            student_number: students.student_number,
-            school_name: students.school_name,
-            is_external: students.is_external,
-            access_code: students.access_code,
-            track: students.track,
-            stars: students.stars,
-            points: students.points,
-            last_active_at: students.last_active_at,
-            grade_name: grades.name,
-          })
-          .from(students)
-          .innerJoin(grades, eq(grades.id, students.grade_id))
-          .where(eq(students.id, studentId))
-          .limit(1),
         db
           .select()
           .from(certificates)
@@ -1450,6 +1637,34 @@ export function createApiRouter(): Router {
         }
       }
 
+      const achievements = await checkAndAwardAchievements(studentId, {
+        student: {
+          id: student.id,
+          full_name: student.full_name,
+          grade_id: student.grade_id,
+          track: student.track || 'general',
+          grade_name: student.grade_name,
+        },
+        studentPassports,
+        settings,
+        existingCerts: certRows,
+        completedStoriesCount: completedRow?.c || 0,
+        vocabCount: vocabRow?.c || 0,
+        pubMap: publishedMap,
+        doneMap: completedMap,
+      });
+
+      const mergedCerts =
+        achievements.issuedCertificates.length > 0
+          ? [...achievements.issuedCertificates, ...certRows]
+          : certRows;
+
+      const finalStudent = {
+        ...student,
+        points: Math.max(0, (student.points || 0) + achievements.awardedPointsDelta),
+        stars: Math.max(0, (student.stars || 0) + achievements.awardedStarsDelta),
+      };
+
       let previousCompletedCount = 0;
       const enrichedPassports = studentPassports.map((p, idx) => {
         const totalSlots = totalSlotMap.get(p.id) || 0;
@@ -1479,16 +1694,16 @@ export function createApiRouter(): Router {
       });
 
       res.json({
-        student: updatedStudentRows[0] || student,
+        student: finalStudent,
         platformName: settings.platform_name,
         schoolNameFallback: settings.school_name,
         passports: enrichedPassports,
-        certificates: certRows,
+        certificates: mergedCerts,
         recentProgress: recentRows[0] || null,
         counts: {
           completedStories: completedRow?.c || 0,
           vocabCount: vocabRow?.c || 0,
-          badgesCount: badgesRow?.c || 0,
+          badgesCount: (badgesRow?.c || 0) + achievements.newBadges.length,
         },
       });
     })
@@ -1521,7 +1736,26 @@ export function createApiRouter(): Router {
         const [[gradeRow], passportStories] = await Promise.all([
           db.select({ name: grades.name }).from(grades).where(eq(grades.id, passport.grade_id)).limit(1),
           db
-            .select()
+            .select({
+              id: stories.id,
+              grade_id: stories.grade_id,
+              passport_id: stories.passport_id,
+              slot_number: stories.slot_number,
+              title: stories.title,
+              author: stories.author,
+              genre: stories.genre,
+              difficulty: stories.difficulty,
+              summary_brief: stories.summary_brief,
+              cover_image: stories.cover_image,
+              target_skills: stories.target_skills,
+              estimated_minutes: stories.estimated_minutes,
+              key_vocab: stories.key_vocab,
+              story_mode: stories.story_mode,
+              pdf_url: stories.pdf_url,
+              interactive_url: stories.interactive_url,
+              status: stories.status,
+              reading_requirement: stories.reading_requirement,
+            })
             .from(stories)
             .where(and(eq(stories.passport_id, passportId), ne(stories.status, 'hidden')))
             .orderBy(asc(stories.slot_number)),
@@ -1541,7 +1775,8 @@ export function createApiRouter(): Router {
         const enriched = passportStories.map((st) => ({
           ...st,
           target_skills: parseJsonSafe(st.target_skills, []),
-          paragraphs: st.status === 'published' ? parseJsonSafe(st.paragraphs, []) : [],
+          paragraphs: [],
+          interactive_nodes: [],
           key_vocab: parseJsonSafe(st.key_vocab, []),
           question_count: questionCountMap.get(st.id) || 0,
           student_progress: null,
@@ -1591,7 +1826,26 @@ export function createApiRouter(): Router {
 
       const [passportStories, [passportCertificate], [studentMeta]] = await Promise.all([
         db
-          .select()
+          .select({
+            id: stories.id,
+            grade_id: stories.grade_id,
+            passport_id: stories.passport_id,
+            slot_number: stories.slot_number,
+            title: stories.title,
+            author: stories.author,
+            genre: stories.genre,
+            difficulty: stories.difficulty,
+            summary_brief: stories.summary_brief,
+            cover_image: stories.cover_image,
+            target_skills: stories.target_skills,
+            estimated_minutes: stories.estimated_minutes,
+            key_vocab: stories.key_vocab,
+            story_mode: stories.story_mode,
+            pdf_url: stories.pdf_url,
+            interactive_url: stories.interactive_url,
+            status: stories.status,
+            reading_requirement: stories.reading_requirement,
+          })
           .from(stories)
           .where(and(eq(stories.passport_id, passportId), ne(stories.status, 'hidden')))
           .orderBy(asc(stories.slot_number)),
@@ -1645,7 +1899,8 @@ export function createApiRouter(): Router {
         return {
           ...st,
           target_skills: parseJsonSafe(st.target_skills, []),
-          paragraphs: st.status === 'published' ? parseJsonSafe(st.paragraphs, []) : [],
+          paragraphs: [],
+          interactive_nodes: [],
           key_vocab: parseJsonSafe(st.key_vocab, []),
           question_count: questionCountMap.get(st.id) || 0,
           student_progress: progress ? { ...progress, is_favorite: Boolean(progress.is_favorite) } : null,
@@ -1736,6 +1991,19 @@ export function createApiRouter(): Router {
           difficulty: q.difficulty,
         }));
 
+        const parsedParagraphs = parseJsonSafe<string[]>(story.paragraphs, []);
+        const pdfPageCount =
+          story.story_mode === 'pdf' && story.pdf_url ? await resolvePdfPageCount(story.pdf_url) : null;
+        const requiredReadingSeconds = computeRequiredReadingSeconds(
+          {
+            story_mode: story.story_mode,
+            estimated_minutes: story.estimated_minutes,
+            paragraphs: parsedParagraphs,
+          },
+          passport.track === 'hemam' ? 'hemam' : 'general',
+          pdfPageCount
+        );
+
         const effectiveMinWords =
           passport.track === 'hemam'
             ? Math.min(settings.summary_rules.minWords || 25, 10)
@@ -1746,7 +2014,7 @@ export function createApiRouter(): Router {
           story: {
             ...story,
             target_skills: parseJsonSafe(story.target_skills, []),
-            paragraphs: parseJsonSafe(story.paragraphs, []),
+            paragraphs: parsedParagraphs,
             key_vocab: parseJsonSafe(story.key_vocab, []),
             interactive_nodes: parseJsonSafe(story.interactive_nodes, []),
           },
@@ -1764,6 +2032,10 @@ export function createApiRouter(): Router {
           summaryRules: {
             ...settings.summary_rules,
             minWords: effectiveMinWords,
+          },
+          readingConfig: {
+            pdfPageCount,
+            requiredReadingSeconds,
           },
           studentMeta: {
             full_name: `معاينة صفحة الطالب (${previewActor})`,
@@ -1882,6 +2154,19 @@ export function createApiRouter(): Router {
         };
       });
 
+      const parsedParagraphs = parseJsonSafe<string[]>(story.paragraphs, []);
+      const pdfPageCount =
+        story.story_mode === 'pdf' && story.pdf_url ? await resolvePdfPageCount(story.pdf_url) : null;
+      const requiredReadingSeconds = computeRequiredReadingSeconds(
+        {
+          story_mode: story.story_mode,
+          estimated_minutes: story.estimated_minutes,
+          paragraphs: parsedParagraphs,
+        },
+        studentMeta?.track === 'hemam' ? 'hemam' : 'general',
+        pdfPageCount
+      );
+
       const effectiveMinWords =
         studentMeta?.track === 'hemam'
           ? Math.min(settings.summary_rules.minWords || 25, 10)
@@ -1891,7 +2176,7 @@ export function createApiRouter(): Router {
         story: {
           ...story,
           target_skills: parseJsonSafe(story.target_skills, []),
-          paragraphs: parseJsonSafe(story.paragraphs, []),
+          paragraphs: parsedParagraphs,
           key_vocab: parseJsonSafe(story.key_vocab, []),
           interactive_nodes: parseJsonSafe(story.interactive_nodes, []),
         },
@@ -1916,6 +2201,10 @@ export function createApiRouter(): Router {
           ...settings.summary_rules,
           minWords: effectiveMinWords,
         },
+        readingConfig: {
+          pdfPageCount,
+          requiredReadingSeconds,
+        },
         studentMeta: studentMeta
           ? {
               ...studentMeta,
@@ -1933,9 +2222,10 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const studentId = req.sessionUser!.userId;
       const storyId = Number(req.params.storyId);
-      const { currentParagraph, markCompleted } = req.body as {
+      const { currentParagraph, markCompleted, elapsedSeconds } = req.body as {
         currentParagraph?: number;
         markCompleted?: boolean;
+        elapsedSeconds?: number;
       };
 
       const [[studentRow], [storyRow]] = await Promise.all([
@@ -1951,6 +2241,8 @@ export function createApiRouter(): Router {
             passport_id: stories.passport_id,
             paragraphs: stories.paragraphs,
             story_mode: stories.story_mode,
+            pdf_url: stories.pdf_url,
+            estimated_minutes: stories.estimated_minutes,
             passport_track: passports.track,
           })
           .from(stories)
@@ -1978,14 +2270,54 @@ export function createApiRouter(): Router {
         .where(and(eq(studentStoryProgress.student_id, studentId), eq(studentStoryProgress.story_id, storyId)))
         .limit(1);
 
-      const maxReached = isExternalMediaMode
-        ? totalParagraphs - 1
-        : Math.max(existing?.max_paragraph_reached || 0, safeParagraph);
-      const computedPercent = isExternalMediaMode
-        ? 100
-        : Math.min(100, Math.round(((maxReached + 1) / totalParagraphs) * 100));
+      let maxReached = Math.max(existing?.max_paragraph_reached || 0, safeParagraph);
+      let computedPercent = 0;
+      let reachedEnd = false;
 
-      const reachedEnd = isExternalMediaMode || maxReached >= totalParagraphs - 1;
+      if (isExternalMediaMode) {
+        const pdfPageCount =
+          storyRow.story_mode === 'pdf' && storyRow.pdf_url ? await resolvePdfPageCount(storyRow.pdf_url) : null;
+        const requiredSeconds = computeRequiredReadingSeconds(
+          {
+            story_mode: storyRow.story_mode,
+            estimated_minutes: storyRow.estimated_minutes,
+            paragraphs,
+          },
+          storyRow.passport_track === 'hemam' ? 'hemam' : 'general',
+          pdfPageCount
+        );
+        const safeElapsed = Math.max(0, Math.floor(Number(elapsedSeconds || 0)));
+        const alreadyDone = Boolean(existing?.reading_completed_at);
+        reachedEnd = alreadyDone || safeElapsed >= requiredSeconds;
+
+        if (markCompleted && !reachedEnd) {
+          const remaining = Math.max(1, requiredSeconds - safeElapsed);
+          return res.status(400).json({
+            error: `يرجى استكمال زمن مطالعة القصة المقدر قبل الانتقال إلى الأسئلة (المتبقي ${remaining} ثانية).`,
+            remainingSeconds: remaining,
+          });
+        }
+
+        maxReached = totalParagraphs - 1;
+        const rawPercent = Math.round((safeElapsed / Math.max(1, requiredSeconds)) * 100);
+        computedPercent =
+          alreadyDone || (Boolean(markCompleted) && reachedEnd)
+            ? 100
+            : Math.min(99, Math.max(existing?.read_percent || 0, rawPercent));
+      } else {
+        reachedEnd =
+          Boolean(existing?.reading_completed_at) ||
+          (totalParagraphs === 1 ? Boolean(markCompleted) : maxReached >= totalParagraphs - 1);
+        if (existing?.reading_completed_at || (Boolean(markCompleted) && reachedEnd)) {
+          computedPercent = 100;
+        } else if (totalParagraphs === 1) {
+          computedPercent = Math.max(existing?.read_percent || 0, 20);
+        } else {
+          const stepPercent = Math.round((maxReached / (totalParagraphs - 1)) * 90);
+          computedPercent = Math.min(95, Math.max(existing?.read_percent || 0, stepPercent));
+        }
+      }
+
       const shouldCompleteReading = Boolean(markCompleted && reachedEnd);
 
       let nextStatus = existing?.status || 'reading';
@@ -2001,19 +2333,24 @@ export function createApiRouter(): Router {
         awardedNow = true;
       }
 
+      let updated: typeof studentStoryProgress.$inferSelect;
       if (!existing) {
-        await db.insert(studentStoryProgress).values({
-          student_id: studentId,
-          story_id: storyId,
-          status: nextStatus,
-          current_paragraph: safeParagraph,
-          max_paragraph_reached: maxReached,
-          read_percent: computedPercent,
-          reading_completed_at: readingCompletedAt,
-          updated_at: new Date(),
-        });
+        const [inserted] = await db
+          .insert(studentStoryProgress)
+          .values({
+            student_id: studentId,
+            story_id: storyId,
+            status: nextStatus,
+            current_paragraph: safeParagraph,
+            max_paragraph_reached: maxReached,
+            read_percent: computedPercent,
+            reading_completed_at: readingCompletedAt,
+            updated_at: new Date(),
+          })
+          .returning();
+        updated = inserted;
       } else {
-        await db
+        const [savedRow] = await db
           .update(studentStoryProgress)
           .set({
             status: nextStatus,
@@ -2023,19 +2360,15 @@ export function createApiRouter(): Router {
             reading_completed_at: existing.reading_completed_at || readingCompletedAt,
             updated_at: new Date(),
           })
-          .where(and(eq(studentStoryProgress.student_id, studentId), eq(studentStoryProgress.story_id, storyId)));
+          .where(and(eq(studentStoryProgress.student_id, studentId), eq(studentStoryProgress.story_id, storyId)))
+          .returning();
+        updated = savedRow;
       }
 
       if (awardedNow) {
         const settings = await getSettings();
         await awardPoints(studentId, settings.points_config.readingComplete || 20, 1);
       }
-
-      const [updated] = await db
-        .select()
-        .from(studentStoryProgress)
-        .where(and(eq(studentStoryProgress.student_id, studentId), eq(studentStoryProgress.story_id, storyId)))
-        .limit(1);
 
       triggerAutoExternalSync('reading_progress_updated');
       res.json({ progress: updated, reachedEnd, awardedNow });
@@ -2284,6 +2617,8 @@ export function createApiRouter(): Router {
         newBadges: [],
         newCertificates: [],
         issuedCertificates: [],
+        awardedPointsDelta: 0,
+        awardedStarsDelta: 0,
       };
 
       if (action === 'submit') {
@@ -2738,11 +3073,12 @@ export function createApiRouter(): Router {
     requireAuth(['teacher', 'admin']),
     asyncHandler(async (req, res) => {
       const user = req.sessionUser!;
-      const { gradeId, section, search, participantFilter } = req.query as {
+      const { gradeId, section, search, participantFilter, schoolFilter } = req.query as {
         gradeId?: string;
         section?: string;
         search?: string;
         participantFilter?: 'all' | 'participants' | 'non_participants';
+        schoolFilter?: 'all' | 'sadara' | 'external';
       };
 
       const [allStudents, teacherScope] = await Promise.all([
@@ -2775,6 +3111,7 @@ export function createApiRouter(): Router {
           if (teacherScope.grades.length > 0 && !teacherScope.grades.includes(st.grade_id)) return false;
           if (teacherScope.sections.length > 0 && !teacherScope.sections.includes(st.section)) return false;
         }
+        if (!matchesSchoolFilter(st.is_external, schoolFilter)) return false;
         if (gradeId && Number(gradeId) !== st.grade_id) return false;
         if (section && section !== st.section) return false;
         if (participantFilter === 'participants' && !st.is_participant) return false;
@@ -2926,6 +3263,8 @@ export function createApiRouter(): Router {
 
         return {
           ...st,
+          school_name: st.school_name || 'مدرسة الصدارة',
+          is_external: Boolean(st.is_external),
           is_participant: Boolean(st.is_participant),
           completedStories,
           completedPassports,
@@ -3051,6 +3390,8 @@ export function createApiRouter(): Router {
           full_name: students.full_name,
           grade_id: students.grade_id,
           section: students.section,
+          school_name: students.school_name,
+          is_external: students.is_external,
           track: students.track,
           is_participant: students.is_participant,
           stars: students.stars,
@@ -3175,7 +3516,12 @@ export function createApiRouter(): Router {
       }));
 
       res.json({
-        student: { ...student, is_participant: Boolean(student.is_participant) },
+        student: {
+          ...student,
+          school_name: student.school_name || 'مدرسة الصدارة',
+          is_external: Boolean(student.is_external),
+          is_participant: Boolean(student.is_participant),
+        },
         storiesProgress,
         answers,
         summaries: formattedSummaries,
@@ -3191,6 +3537,7 @@ export function createApiRouter(): Router {
     asyncHandler(async (req, res) => {
       const user = req.sessionUser!;
       const statusFilter = (req.query.status as string) || 'all';
+      const schoolFilter = (req.query.schoolFilter as string) || 'all';
       const [rows, settings, teacherScope] = await Promise.all([
         db
           .select({
@@ -3216,6 +3563,8 @@ export function createApiRouter(): Router {
             student_name: students.full_name,
             grade_id: students.grade_id,
             section: students.section,
+            school_name: students.school_name,
+            is_external: students.is_external,
             grade_name: grades.name,
           })
           .from(summaries)
@@ -3236,11 +3585,14 @@ export function createApiRouter(): Router {
             if (teacherScope.grades.length > 0 && !teacherScope.grades.includes(r.grade_id)) return false;
             if (teacherScope.sections.length > 0 && !teacherScope.sections.includes(r.section)) return false;
           }
+          if (!matchesSchoolFilter(r.is_external, schoolFilter)) return false;
           if (statusFilter !== 'all' && r.status !== statusFilter) return false;
           return true;
         })
         .map((r) => ({
           ...r,
+          school_name: r.school_name || 'مدرسة الصدارة',
+          is_external: Boolean(r.is_external),
           teacher_scores: parseJsonSafe(r.teacher_scores, {}),
           history: parseJsonSafe(r.history, []),
         }));
@@ -3341,7 +3693,7 @@ export function createApiRouter(): Router {
     requireAuth(['teacher', 'admin']),
     asyncHandler(async (req, res) => {
       const user = req.sessionUser!;
-      const { gradeId, section, participantFilter, passportId, storyId, fromDate, toDate } = req.query as Record<
+      const { gradeId, section, participantFilter, schoolFilter, passportId, storyId, fromDate, toDate } = req.query as Record<
         string,
         string | undefined
       >;
@@ -3353,6 +3705,8 @@ export function createApiRouter(): Router {
             full_name: students.full_name,
             grade_id: students.grade_id,
             section: students.section,
+            school_name: students.school_name,
+            is_external: students.is_external,
             is_participant: students.is_participant,
             points: students.points,
             stars: students.stars,
@@ -3370,6 +3724,7 @@ export function createApiRouter(): Router {
           if (teacherScope.grades.length > 0 && !teacherScope.grades.includes(s.grade_id)) return false;
           if (teacherScope.sections.length > 0 && !teacherScope.sections.includes(s.section)) return false;
         }
+        if (!matchesSchoolFilter(s.is_external, schoolFilter)) return false;
         if (gradeId && Number(gradeId) !== s.grade_id) return false;
         if (section && section !== s.section) return false;
         if (participantFilter === 'participants' && !s.is_participant) return false;
@@ -3466,6 +3821,8 @@ export function createApiRouter(): Router {
         })),
         studentRows: scopedStudents.map((s) => ({
           ...s,
+          school_name: s.school_name || 'مدرسة الصدارة',
+          is_external: Boolean(s.is_external),
           is_participant: Boolean(s.is_participant),
           completedInFilter: progressRows.filter((r) => r.student_id === s.id && r.status === 'completed').length,
         })),
@@ -4129,6 +4486,7 @@ export function createApiRouter(): Router {
         })
         .where(eq(platformSettings.id, 1));
 
+      invalidateSettingsCache();
       triggerAutoExternalSync('settings_updated');
       res.json({ settings: await getSettings() });
     })
@@ -4221,6 +4579,7 @@ export function createApiRouter(): Router {
             description: (description || '').trim(),
           })
           .returning({ id: grades.id });
+        invalidateContentCache();
         triggerAutoExternalSync('grade_created');
         res.json({ id: created.id });
       } catch {
@@ -4249,6 +4608,7 @@ export function createApiRouter(): Router {
           description: (description || '').trim(),
         })
         .where(eq(grades.id, id));
+      invalidateContentCache();
       triggerAutoExternalSync('grade_updated');
       res.json({ ok: true });
     })
@@ -4259,6 +4619,7 @@ export function createApiRouter(): Router {
     requireAuth(['admin']),
     asyncHandler(async (req, res) => {
       await db.delete(grades).where(eq(grades.id, Number(req.params.id)));
+      invalidateContentCache();
       triggerAutoExternalSync('grade_deleted');
       res.json({ ok: true });
     })
@@ -4292,6 +4653,7 @@ export function createApiRouter(): Router {
           track: trackVal,
         })
         .returning({ id: passports.id });
+      invalidateContentCache();
       triggerAutoExternalSync('passport_created');
       res.json({ id: created.id });
     })
@@ -4325,6 +4687,7 @@ export function createApiRouter(): Router {
         updatePayload.is_hidden = b.is_hidden ? 1 : 0;
       }
       await db.update(passports).set(updatePayload).where(eq(passports.id, id));
+      invalidateContentCache();
       triggerAutoExternalSync('passport_updated');
       res.json({ ok: true });
     })
@@ -4350,6 +4713,7 @@ export function createApiRouter(): Router {
       if (!updated) {
         return res.status(404).json({ error: 'الجواز غير موجود.' });
       }
+      invalidateContentCache();
       triggerAutoExternalSync('passport_visibility_updated');
       res.json({ ok: true, id: updated.id, is_hidden: Boolean(updated.is_hidden) });
     })
@@ -4388,6 +4752,7 @@ export function createApiRouter(): Router {
           .returning({ id: passports.id });
       }
 
+      invalidateContentCache();
       triggerAutoExternalSync('passports_bulk_visibility_updated');
       res.json({ ok: true, updatedCount: updatedRows.length, is_hidden });
     })
@@ -4425,6 +4790,7 @@ export function createApiRouter(): Router {
       if (!updated) {
         return res.status(404).json({ error: 'الجواز غير موجود.' });
       }
+      invalidateContentCache();
       triggerAutoExternalSync('passport_renamed');
       res.json({ ok: true, title: updated.title, badge_label: updated.badge_label });
     })
@@ -4448,6 +4814,7 @@ export function createApiRouter(): Router {
       if (!updated) {
         return res.status(404).json({ error: 'الجواز غير موجود.' });
       }
+      invalidateContentCache();
       triggerAutoExternalSync('passport_color_updated');
       res.json({ ok: true, color: updated.color });
     })
@@ -4487,6 +4854,7 @@ export function createApiRouter(): Router {
         await db.update(passports).set({ color: officialColorSql });
       }
 
+      invalidateContentCache();
       triggerAutoExternalSync('passports_official_colors_applied');
       res.json({ ok: true });
     })
@@ -4552,6 +4920,7 @@ export function createApiRouter(): Router {
         return res.status(404).json({ error: 'الجواز غير موجود.' });
       }
 
+      invalidateContentCache();
       triggerAutoExternalSync('passport_deleted');
       res.json({ ok: true, ...result });
     })
@@ -4580,6 +4949,7 @@ export function createApiRouter(): Router {
               .where(eq(passports.id, cleanIds[i]));
           }
         });
+        invalidateContentCache();
         triggerAutoExternalSync('passports_reordered');
         return res.json({ ok: true });
       }
@@ -4624,6 +4994,7 @@ export function createApiRouter(): Router {
         }
       });
 
+      invalidateContentCache();
       triggerAutoExternalSync('passports_reordered');
       res.json({ ok: true });
     })
@@ -4923,6 +5294,7 @@ export function createApiRouter(): Router {
         return { transferredPassports, transferredStories, transferredQuestions };
       });
 
+      invalidateContentCache();
       triggerAutoExternalSync(`passports_${action}_grade`);
       res.json({ ok: true, action, ...summary });
     })
@@ -5032,6 +5404,7 @@ export function createApiRouter(): Router {
           status: String(b.status || 'draft'),
         })
         .returning({ id: stories.id });
+      invalidateContentCache();
       triggerAutoExternalSync('story_created');
       res.json({ id: created.id });
     })
@@ -5087,6 +5460,7 @@ export function createApiRouter(): Router {
           status: String(b.status || 'draft'),
         })
         .where(eq(stories.id, id));
+      invalidateContentCache();
       triggerAutoExternalSync('story_updated');
       res.json({ ok: true });
     })
@@ -5144,6 +5518,7 @@ export function createApiRouter(): Router {
         );
       }
 
+      invalidateContentCache();
       triggerAutoExternalSync('story_duplicated');
       res.json({ id: created.id });
     })
@@ -5154,6 +5529,7 @@ export function createApiRouter(): Router {
     requireContentEditor,
     asyncHandler(async (req, res) => {
       await db.delete(stories).where(eq(stories.id, Number(req.params.id)));
+      invalidateContentCache();
       triggerAutoExternalSync('story_deleted');
       res.json({ ok: true });
     })
@@ -5188,6 +5564,7 @@ export function createApiRouter(): Router {
           .delete(stories)
           .where(inArray(stories.id, storyIds))
           .returning({ id: stories.id });
+        invalidateContentCache();
         triggerAutoExternalSync('stories_bulk_delete');
         return res.json({ ok: true, action, affectedCount: deleted.length });
       }
@@ -5325,6 +5702,7 @@ export function createApiRouter(): Router {
         return { affectedCount, copiedQuestions };
       });
 
+      invalidateContentCache();
       triggerAutoExternalSync(`stories_bulk_${action}`);
       res.json({ ok: true, action, ...result });
     })
@@ -5373,6 +5751,7 @@ export function createApiRouter(): Router {
           is_active: b.is_active !== false ? 1 : 0,
         })
         .returning({ id: questions.id });
+      invalidateContentCache();
       triggerAutoExternalSync('question_created');
       res.json({ id: created.id });
     })
@@ -5401,6 +5780,7 @@ export function createApiRouter(): Router {
           is_active: b.is_active !== false ? 1 : 0,
         })
         .where(eq(questions.id, id));
+      invalidateContentCache();
       triggerAutoExternalSync('question_updated');
       res.json({ ok: true });
     })
@@ -5411,6 +5791,7 @@ export function createApiRouter(): Router {
     requireContentEditor,
     asyncHandler(async (req, res) => {
       await db.delete(questions).where(eq(questions.id, Number(req.params.id)));
+      invalidateContentCache();
       triggerAutoExternalSync('question_deleted');
       res.json({ ok: true });
     })
@@ -5769,6 +6150,7 @@ export function createApiRouter(): Router {
         }
       });
 
+      invalidateContentCache();
       triggerAutoExternalSync('questions_auto_filled');
       res.json({
         ok: true,
@@ -6016,6 +6398,7 @@ export function createApiRouter(): Router {
         }
       });
 
+      invalidateContentCache();
       triggerAutoExternalSync('questions_imported');
       res.json({
         ok: true,
@@ -6565,6 +6948,7 @@ export function createApiRouter(): Router {
           is_active: b.is_active !== false ? 1 : 0,
         })
         .returning({ id: badges.id });
+      invalidateContentCache();
       triggerAutoExternalSync('badge_created');
       res.json({ id: created.id });
     })
@@ -6589,6 +6973,7 @@ export function createApiRouter(): Router {
           is_active: b.is_active !== false ? 1 : 0,
         })
         .where(eq(badges.id, id));
+      invalidateContentCache();
       triggerAutoExternalSync('badge_updated');
       res.json({ ok: true });
     })
@@ -6599,6 +6984,7 @@ export function createApiRouter(): Router {
     requireAuth(['admin']),
     asyncHandler(async (req, res) => {
       await db.delete(badges).where(eq(badges.id, Number(req.params.id)));
+      invalidateContentCache();
       triggerAutoExternalSync('badge_deleted');
       res.json({ ok: true });
     })

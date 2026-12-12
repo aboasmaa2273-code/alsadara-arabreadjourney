@@ -199,6 +199,8 @@ export interface StudentSummary {
   student_name?: string;
   grade_name?: string;
   section?: string;
+  school_name?: string;
+  is_external?: boolean;
   content: string;
   word_count: number;
   status: 'draft' | 'submitted' | 'evaluated' | 'revision_requested';
@@ -265,6 +267,7 @@ export interface SessionUser {
   studentNumber?: string | null;
   accessCode?: string | null;
   track?: 'general' | 'hemam';
+  isParticipant?: boolean;
   canEditContent?: boolean;
   specialty?: string;
 }

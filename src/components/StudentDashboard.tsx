@@ -5,18 +5,29 @@ import {
   Award,
   BookMarked,
   BookOpen,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   Heart,
   Lock,
+  MessageCircle,
+  Phone,
   Plus,
   Printer,
+  Send,
   Sparkles,
   Star,
   Trash2,
   Trophy,
 } from 'lucide-react';
-import { apiFetch, getStoryStageLabel } from '../lib/api';
+import { apiFetch, apiFetchCached, getStoryStageLabel, invalidateApiCache, prefetchApi } from '../lib/api';
+import {
+  buildParentCompetitionMessage,
+  normalizePhoneField,
+  toSmsHref,
+  toWhatsAppHref,
+} from '../lib/parentMessage';
 import { getPassportPalette } from '../lib/passportColors';
 import { CertificateCard, CertificateModal, type CertificateHolderInfo } from './CertificateCard';
 import type {
@@ -69,6 +80,7 @@ export function StudentDashboard({
     section: string;
     student_number?: string | null;
     school_name?: string;
+    parent_phone?: string | null;
     is_external?: number | boolean;
     access_code?: string | null;
     track?: 'general' | 'hemam';
@@ -76,6 +88,9 @@ export function StudentDashboard({
     points: number;
   } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [showParentShare, setShowParentShare] = useState(false);
+  const [parentSharePhone, setParentSharePhone] = useState('');
+  const [copiedParentMsg, setCopiedParentMsg] = useState(false);
   const [passports, setPassports] = useState<Passport[]>([]);
   const [journeyCertificates, setJourneyCertificates] = useState<Certificate[]>([]);
   const [platformName, setPlatformName] = useState('');
@@ -139,7 +154,6 @@ export function StudentDashboard({
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
     setError('');
     setPreviewNotice('');
 
@@ -148,8 +162,18 @@ export function StudentDashboard({
     if (isPreviewMode && previewTrack) previewParams.set('track', previewTrack);
     const previewQuery = previewParams.toString() ? `?${previewParams.toString()}` : '';
 
+    const hasVisibleContent =
+      (mode === 'journey' && student !== null && passports.length > 0 && !isPreviewMode) ||
+      (mode === 'passport' && activePassport?.id === selectedPassportId && !isPreviewMode) ||
+      (mode === 'vocab' && vocabItems.length > 0 && !isPreviewMode) ||
+      (mode === 'portfolio' && portfolioData !== null && !isPreviewMode);
+
+    if (!hasVisibleContent) {
+      setLoading(true);
+    }
+
     if (mode === 'journey') {
-      apiFetch<{
+      type JourneyPayload = {
         previewRole?: string;
         hiddenPassports?: Array<{ id: number; title: string }>;
         student: typeof student;
@@ -159,53 +183,78 @@ export function StudentDashboard({
         certificates?: Certificate[];
         recentProgress: typeof recentProgress;
         counts: typeof counts;
-      }>(`/api/student/journey${previewQuery}`)
-        .then((d) => {
-          if (!active) return;
-          setPreviewRole(d.previewRole || null);
-          setHiddenPassports(Array.isArray(d.hiddenPassports) ? d.hiddenPassports : []);
-          setStudent(d.student ?? null);
-          setPlatformName(d.platformName || '');
-          setSchoolNameFallback(d.schoolNameFallback || 'مدرسة الصدارة');
-          setPassports(Array.isArray(d.passports) ? d.passports : []);
-          setJourneyCertificates(Array.isArray(d.certificates) ? d.certificates : []);
-          setRecentProgress(d.recentProgress ?? null);
-          setCounts({
-            completedStories: Number(d.counts?.completedStories ?? 0),
-            vocabCount: Number(d.counts?.vocabCount ?? 0),
-            badgesCount: Number(d.counts?.badgesCount ?? 0),
-          });
-        })
+      };
+      const applyJourney = (d: JourneyPayload) => {
+        if (!active) return;
+        setPreviewRole(d.previewRole || null);
+        setHiddenPassports(Array.isArray(d.hiddenPassports) ? d.hiddenPassports : []);
+        setStudent(d.student ?? null);
+        setPlatformName(d.platformName || '');
+        setSchoolNameFallback(d.schoolNameFallback || 'مدرسة الصدارة');
+        const list = Array.isArray(d.passports) ? d.passports : [];
+        setPassports(list);
+        setJourneyCertificates(Array.isArray(d.certificates) ? d.certificates : []);
+        setRecentProgress(d.recentProgress ?? null);
+        setCounts({
+          completedStories: Number(d.counts?.completedStories ?? 0),
+          vocabCount: Number(d.counts?.vocabCount ?? 0),
+          badgesCount: Number(d.counts?.badgesCount ?? 0),
+        });
+        const firstOpen = list.find((p) => p.status_for_student !== 'locked');
+        if (firstOpen) {
+          prefetchApi(`/api/student/passports/${firstOpen.id}/stories`);
+        }
+        if (d.recentProgress?.story_id) {
+          prefetchApi(`/api/student/stories/${d.recentProgress.story_id}`);
+        }
+      };
+
+      const url = `/api/student/journey${previewQuery}`;
+      apiFetchCached<JourneyPayload>(url, { onFreshData: applyJourney })
+        .then(applyJourney)
         .catch((err) => active && setError(err instanceof Error ? err.message : 'تعذر تحميل الرحلة.'))
         .finally(() => active && setLoading(false));
     } else if (mode === 'passport' && selectedPassportId) {
-      apiFetch<{
+      type PassportPayload = {
         passport: Passport;
         stories: Story[];
         passportCertificate?: Certificate | null;
         studentMeta?: CertificateHolderInfo & { default_school_name?: string };
-      }>(`/api/student/passports/${selectedPassportId}/stories`)
-        .then((d) => {
-          if (!active) return;
-          setActivePassport(d.passport ?? null);
-          setStories(Array.isArray(d.stories) ? d.stories : []);
-          setPassportCertificate(d.passportCertificate || null);
-          if (d.studentMeta) {
-            setPassportStudentMeta({
-              ...d.studentMeta,
-              school_name: d.studentMeta.school_name || d.studentMeta.default_school_name,
-            });
-          }
-        })
+      };
+      const applyPassport = (d: PassportPayload) => {
+        if (!active) return;
+        setActivePassport(d.passport ?? null);
+        const loadedStories = Array.isArray(d.stories) ? d.stories : [];
+        setStories(loadedStories);
+        setPassportCertificate(d.passportCertificate || null);
+        if (d.studentMeta) {
+          setPassportStudentMeta({
+            ...d.studentMeta,
+            school_name: d.studentMeta.school_name || d.studentMeta.default_school_name,
+          });
+        }
+        const nextToRead = loadedStories.find(
+          (s) => s.status === 'published' && s.student_progress?.status !== 'completed'
+        );
+        if (nextToRead) {
+          prefetchApi(`/api/student/stories/${nextToRead.id}`);
+        }
+      };
+
+      const url = `/api/student/passports/${selectedPassportId}/stories`;
+      apiFetchCached<PassportPayload>(url, { onFreshData: applyPassport })
+        .then(applyPassport)
         .catch((err) => active && setError(err instanceof Error ? err.message : 'تعذر تحميل القصص.'))
         .finally(() => active && setLoading(false));
     } else if (mode === 'vocab') {
-      apiFetch<{ items: VocabularyItem[] }>('/api/student/vocabulary')
+      apiFetchCached<{ items: VocabularyItem[] }>('/api/student/vocabulary', {
+        onFreshData: (d) => active && setVocabItems(Array.isArray(d.items) ? d.items : []),
+      })
         .then((d) => active && setVocabItems(Array.isArray(d.items) ? d.items : []))
         .catch((err) => active && setError(err instanceof Error ? err.message : 'تعذر تحميل المفردات.'))
         .finally(() => active && setLoading(false));
     } else if (mode === 'portfolio') {
-      apiFetch<{
+      type PortfolioPayload = {
         student: typeof student;
         settings: { platform_name: string; school_name: string };
         passportProgress: NonNullable<typeof portfolioData>['passportProgress'];
@@ -215,22 +264,27 @@ export function StudentDashboard({
         badges: Badge[];
         certificates: Certificate[];
         skills: NonNullable<typeof portfolioData>['skills'];
-      }>(`/api/student/portfolio${previewQuery}`)
-        .then((d) => {
-          if (!active) return;
-          setStudent(d.student ?? null);
-          setPortfolioData({
-            platform_name: d.settings?.platform_name || '',
-            school_name: d.settings?.school_name || 'مدرسة الصدارة',
-            passportProgress: Array.isArray(d.passportProgress) ? d.passportProgress : [],
-            storiesProgress: Array.isArray(d.storiesProgress) ? d.storiesProgress : [],
-            summaries: Array.isArray(d.summaries) ? d.summaries : [],
-            vocab: Array.isArray(d.vocab) ? d.vocab : [],
-            badges: Array.isArray(d.badges) ? d.badges : [],
-            certificates: Array.isArray(d.certificates) ? d.certificates : [],
-            skills: Array.isArray(d.skills) ? d.skills : [],
-          });
-        })
+      };
+      const applyPortfolio = (d: PortfolioPayload) => {
+        if (!active) return;
+        setStudent(d.student ?? null);
+        setPortfolioData({
+          platform_name: d.settings?.platform_name || '',
+          school_name: d.settings?.school_name || 'مدرسة الصدارة',
+          passportProgress: Array.isArray(d.passportProgress) ? d.passportProgress : [],
+          storiesProgress: Array.isArray(d.storiesProgress) ? d.storiesProgress : [],
+          summaries: Array.isArray(d.summaries) ? d.summaries : [],
+          vocab: Array.isArray(d.vocab) ? d.vocab : [],
+          badges: Array.isArray(d.badges) ? d.badges : [],
+          certificates: Array.isArray(d.certificates) ? d.certificates : [],
+          skills: Array.isArray(d.skills) ? d.skills : [],
+        });
+      };
+
+      apiFetchCached<PortfolioPayload>(`/api/student/portfolio${previewQuery}`, {
+        onFreshData: applyPortfolio,
+      })
+        .then(applyPortfolio)
         .catch((err) => active && setError(err instanceof Error ? err.message : 'تعذر تحميل ملف الإنجاز.'))
         .finally(() => active && setLoading(false));
     } else {
@@ -264,6 +318,7 @@ export function StudentDashboard({
       setNewMeaning('');
       setNewContext('');
       setNewSentence('');
+      invalidateApiCache('/api/student/');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر إضافة الكلمة.');
     }
@@ -276,12 +331,37 @@ export function StudentDashboard({
     }
     await apiFetch(`/api/student/vocabulary/${id}`, { method: 'DELETE' });
     setVocabItems((prev) => prev.filter((i) => i.id !== id));
+    invalidateApiCache('/api/student/');
   };
 
   if (loading) {
     return (
-      <div className="max-w-7xl mx-auto px-4 py-16 text-center text-sm text-slate-500">
-        جاري تحميل بيانات رحلتك القرائية...
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6 animate-pulse">
+        <div className="h-32 bg-white border border-slate-200 rounded-2xl p-6 flex items-center justify-between gap-4">
+          <div className="space-y-3 flex-1">
+            <div className="h-3.5 w-48 bg-slate-200 rounded" />
+            <div className="h-6 w-64 bg-slate-200 rounded" />
+            <div className="h-3 w-80 max-w-full bg-slate-100 rounded" />
+          </div>
+          <div className="hidden sm:grid grid-cols-4 gap-3 w-96">
+            <div className="h-16 bg-slate-100 rounded-xl" />
+            <div className="h-16 bg-slate-100 rounded-xl" />
+            <div className="h-16 bg-slate-100 rounded-xl" />
+            <div className="h-16 bg-slate-100 rounded-xl" />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          {[1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="h-64 bg-white border border-slate-200 rounded-2xl overflow-hidden">
+              <div className="h-28 bg-slate-200" />
+              <div className="p-5 space-y-3">
+                <div className="h-3.5 w-3/4 bg-slate-200 rounded" />
+                <div className="h-3 w-1/2 bg-slate-100 rounded" />
+                <div className="h-9 w-28 bg-slate-200 rounded-xl mt-4" />
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
     );
   }
@@ -336,24 +416,113 @@ export function StudentDashboard({
                 : 'كل خطوة تقرؤها وتلخّصها تُحفظ تلقائيًا في رحلتك نحو وسام الصدارة.'}
             </p>
             {student?.access_code && (
-              <div className="pt-1 flex flex-wrap items-center gap-2 text-xs">
-                <span className="text-slate-700 font-semibold">كود الدخول الخاص بك:</span>
-                <code className="font-mono-num font-bold px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 select-all">
-                  {student.access_code}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (student.access_code && navigator.clipboard) {
-                      navigator.clipboard.writeText(student.access_code).catch(() => {});
-                    }
-                    setCopiedCode(true);
-                    setTimeout(() => setCopiedCode(false), 2000);
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold cursor-pointer"
-                >
-                  {copiedCode ? 'تم النسخ ✓' : 'نسخ الكود'}
-                </button>
+              <div className="pt-1 space-y-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-slate-700 font-semibold">كود الدخول الخاص بك:</span>
+                  <code className="font-mono-num font-bold px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 select-all">
+                    {student.access_code}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (student.access_code && navigator.clipboard) {
+                        navigator.clipboard.writeText(student.access_code).catch(() => {});
+                      }
+                      setCopiedCode(true);
+                      setTimeout(() => setCopiedCode(false), 2000);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold cursor-pointer"
+                  >
+                    {copiedCode ? 'تم النسخ ✓' : 'نسخ الكود'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!parentSharePhone && student.parent_phone) {
+                        setParentSharePhone(student.parent_phone);
+                      }
+                      setShowParentShare((prev) => !prev);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 text-emerald-900 font-semibold cursor-pointer"
+                  >
+                    <Send className="w-3 h-3" />
+                    <span>إرسال الكود لولي الأمر (واتساب / SMS)</span>
+                  </button>
+                </div>
+
+                {showParentShare && (() => {
+                  const activePhone = parentSharePhone || student.parent_phone || '';
+                  const msg = buildParentCompetitionMessage({
+                    studentName: student.full_name,
+                    gradeName: student.grade_name,
+                    schoolName: student.school_name || schoolNameFallback,
+                    code: student.access_code,
+                  });
+                  const waHref = toWhatsAppHref(activePhone, msg);
+                  const smsHref = toSmsHref(activePhone, msg);
+                  return (
+                    <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 max-w-md space-y-2 text-xs">
+                      <p className="text-[11px] font-bold text-emerald-950">
+                        أدخل رقم ولي الأمر لإرسال رسالة اعتماد المشاركة في المسابقة مع كود الدخول:
+                      </p>
+                      <input
+                        type="tel"
+                        dir="ltr"
+                        inputMode="tel"
+                        value={parentSharePhone}
+                        onChange={(e) => setParentSharePhone(normalizePhoneField(e.target.value))}
+                        placeholder="0501234567"
+                        className="w-full px-3 py-1.5 text-xs font-mono-num text-right border border-emerald-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
+                      />
+                      <div className="flex flex-wrap items-center gap-2">
+                        {waHref ? (
+                          <a
+                            href={waHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>إرسال عبر واتساب</span>
+                          </a>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-200 text-slate-500 font-semibold">
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>أدخل الرقم للواتساب</span>
+                          </span>
+                        )}
+                        {smsHref ? (
+                          <a
+                            href={smsHref}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-emerald-300 hover:bg-emerald-100 text-emerald-900 font-bold"
+                          >
+                            <Phone className="w-3.5 h-3.5" />
+                            <span>رسالة نصية SMS</span>
+                          </a>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-100 text-slate-400 font-semibold">
+                            <Phone className="w-3.5 h-3.5" />
+                            <span>أدخل الرقم للرسالة</span>
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (navigator.clipboard) {
+                              navigator.clipboard.writeText(msg).catch(() => {});
+                            }
+                            setCopiedParentMsg(true);
+                            setTimeout(() => setCopiedParentMsg(false), 2000);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-800 font-semibold cursor-pointer"
+                        >
+                          {copiedParentMsg ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                          <span>{copiedParentMsg ? 'تم النسخ' : 'نسخ الرسالة'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -441,6 +610,8 @@ export function StudentDashboard({
             </div>
             <button
               type="button"
+              onMouseEnter={() => prefetchApi(`/api/student/stories/${recentProgress.story_id}`)}
+              onFocus={() => prefetchApi(`/api/student/stories/${recentProgress.story_id}`)}
               onClick={() => onOpenStory(recentProgress.story_id)}
               className="inline-flex items-center gap-2 px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold rounded-xl shrink-0 cursor-pointer"
             >
@@ -531,6 +702,9 @@ export function StudentDashboard({
                 return (
                   <div
                     key={p.id}
+                    onMouseEnter={() => {
+                      if (!isLocked) prefetchApi(`/api/student/passports/${p.id}/stories`);
+                    }}
                     className={`border rounded-2xl overflow-hidden flex flex-col justify-between transition-transform duration-150 shadow-sm ${
                       isLocked ? 'opacity-95' : 'hover:-translate-y-0.5'
                     }`}
@@ -800,6 +974,7 @@ export function StudentDashboard({
               return (
                 <div
                   key={st.id}
+                  onMouseEnter={() => prefetchApi(`/api/student/stories/${st.id}`)}
                   className="bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col justify-between hover:border-slate-300 transition-colors"
                 >
                   <div>

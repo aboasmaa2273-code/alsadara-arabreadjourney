@@ -16,7 +16,27 @@ import {
 } from '../src/db/schema.ts';
 import type { Certificate, PlatformSettings, RubricCriterion } from '../src/types.ts';
 
+const SETTINGS_TTL_MS = 60_000;
+const CONTENT_TTL_MS = 30_000;
+
+let cachedSettings: { data: PlatformSettings; cachedAt: number } | null = null;
+const passportsCache = new Map<string, { data: Array<typeof passports.$inferSelect>; cachedAt: number }>();
+let cachedActiveBadges: { data: Array<typeof badges.$inferSelect>; cachedAt: number } | null = null;
+
+export function invalidateSettingsCache(): void {
+  cachedSettings = null;
+}
+
+export function invalidateContentCache(): void {
+  passportsCache.clear();
+  cachedActiveBadges = null;
+}
+
 export async function getSettings(): Promise<PlatformSettings> {
+  const now = Date.now();
+  if (cachedSettings && now - cachedSettings.cachedAt < SETTINGS_TTL_MS) {
+    return cachedSettings.data;
+  }
   const rows = await db
     .select()
     .from(platformSettings)
@@ -26,7 +46,7 @@ export async function getSettings(): Promise<PlatformSettings> {
   if (!row) {
     throw new Error('Platform settings not initialized');
   }
-  return {
+  const parsed: PlatformSettings = {
     platform_name: row.platform_name,
     hero_title: row.hero_title,
     hero_subtitle: row.hero_subtitle,
@@ -63,6 +83,18 @@ export async function getSettings(): Promise<PlatformSettings> {
     }),
     classroom_sections: parseJsonSafe(row.classroom_sections, ['1', '2', '3', '4', '5', '6', '7']),
   };
+  cachedSettings = { data: parsed, cachedAt: now };
+  return parsed;
+}
+
+async function getActiveBadgesCached() {
+  const now = Date.now();
+  if (cachedActiveBadges && now - cachedActiveBadges.cachedAt < CONTENT_TTL_MS) {
+    return cachedActiveBadges.data;
+  }
+  const rows = await db.select().from(badges).where(eq(badges.is_active, 1));
+  cachedActiveBadges = { data: rows, cachedAt: now };
+  return rows;
 }
 
 export async function awardPoints(
@@ -82,12 +114,21 @@ export async function awardPoints(
 
 export async function getPassportsForStudent(gradeId: number, track: string) {
   const safeTrack = track === 'hemam' ? 'hemam' : 'general';
+  const cacheKey = safeTrack === 'hemam' ? 'hemam:all' : `general:${gradeId}`;
+  const now = Date.now();
+  const cached = passportsCache.get(cacheKey);
+  if (cached && now - cached.cachedAt < CONTENT_TTL_MS) {
+    return cached.data;
+  }
+
   if (safeTrack === 'hemam') {
-    return db
+    const hemamRows = await db
       .select()
       .from(passports)
       .where(and(eq(passports.track, 'hemam'), eq(passports.is_hidden, 0)))
       .orderBy(asc(passports.order_index), asc(passports.id));
+    passportsCache.set(cacheKey, { data: hemamRows, cachedAt: now });
+    return hemamRows;
   }
 
   let rows = await db
@@ -113,6 +154,7 @@ export async function getPassportsForStudent(gradeId: number, track: string) {
       }
     }
   }
+  passportsCache.set(cacheKey, { data: rows, cachedAt: now });
   return rows;
 }
 
@@ -125,34 +167,64 @@ export async function isPassportAccessibleToStudent(
   return allowedPassports.some((p) => p.id === passportId);
 }
 
-export async function checkAndAwardAchievements(studentId: number): Promise<{
+export interface AchievementPreload {
+  student?: {
+    id: number;
+    full_name: string;
+    grade_id: number;
+    track: string;
+    grade_name: string;
+  };
+  studentPassports?: Array<typeof passports.$inferSelect>;
+  settings?: PlatformSettings;
+  existingCerts?: Array<typeof certificates.$inferSelect>;
+  completedStoriesCount?: number;
+  vocabCount?: number;
+  pubMap?: Map<number, number>;
+  doneMap?: Map<number, number>;
+}
+
+export async function checkAndAwardAchievements(
+  studentId: number,
+  preloaded?: AchievementPreload
+): Promise<{
   newBadges: string[];
   newCertificates: string[];
   issuedCertificates: Certificate[];
+  awardedPointsDelta: number;
+  awardedStarsDelta: number;
 }> {
   const newBadges: string[] = [];
   const newCertificates: string[] = [];
   const issuedCertificates: Certificate[] = [];
+  let awardedPointsDelta = 0;
+  let awardedStarsDelta = 0;
 
-  const [student] = await db
-    .select({
-      id: students.id,
-      full_name: students.full_name,
-      grade_id: students.grade_id,
-      track: students.track,
-      grade_name: grades.name,
-    })
-    .from(students)
-    .innerJoin(grades, eq(grades.id, students.grade_id))
-    .where(eq(students.id, studentId))
-    .limit(1);
+  const student =
+    preloaded?.student ??
+    (
+      await db
+        .select({
+          id: students.id,
+          full_name: students.full_name,
+          grade_id: students.grade_id,
+          track: students.track,
+          grade_name: grades.name,
+        })
+        .from(students)
+        .innerJoin(grades, eq(grades.id, students.grade_id))
+        .where(eq(students.id, studentId))
+        .limit(1)
+    )[0];
 
-  if (!student) return { newBadges, newCertificates, issuedCertificates };
+  if (!student) {
+    return { newBadges, newCertificates, issuedCertificates, awardedPointsDelta, awardedStarsDelta };
+  }
 
   const [
-    [completedRow],
+    completedRow,
     [submittedRow],
-    [vocabRow],
+    vocabRow,
     [maxScoreRow],
     studentPassports,
     existingCerts,
@@ -160,33 +232,40 @@ export async function checkAndAwardAchievements(studentId: number): Promise<{
     existingBadgeRows,
     settings,
   ] = await Promise.all([
-    db
-      .select({ c: sql<number>`count(*)::int` })
-      .from(studentStoryProgress)
-      .where(and(eq(studentStoryProgress.student_id, studentId), eq(studentStoryProgress.status, 'completed'))),
+    preloaded?.completedStoriesCount !== undefined
+      ? Promise.resolve({ c: preloaded.completedStoriesCount })
+      : db
+          .select({ c: sql<number>`count(*)::int` })
+          .from(studentStoryProgress)
+          .where(and(eq(studentStoryProgress.student_id, studentId), eq(studentStoryProgress.status, 'completed')))
+          .then((r) => r[0]),
     db
       .select({ c: sql<number>`count(*)::int` })
       .from(summaries)
       .where(and(eq(summaries.student_id, studentId), inArray(summaries.status, ['submitted', 'evaluated']))),
-    db
-      .select({ c: sql<number>`count(*)::int` })
-      .from(vocabulary)
-      .where(eq(vocabulary.student_id, studentId)),
+    preloaded?.vocabCount !== undefined
+      ? Promise.resolve({ c: preloaded.vocabCount })
+      : db
+          .select({ c: sql<number>`count(*)::int` })
+          .from(vocabulary)
+          .where(eq(vocabulary.student_id, studentId))
+          .then((r) => r[0]),
     db
       .select({ m: sql<number>`coalesce(max(${summaries.total_score}), 0)::double precision` })
       .from(summaries)
       .where(eq(summaries.student_id, studentId)),
-    getPassportsForStudent(student.grade_id, student.track || 'general'),
-    db
-      .select()
-      .from(certificates)
-      .where(eq(certificates.student_id, studentId)),
-    db.select().from(badges).where(eq(badges.is_active, 1)),
+    preloaded?.studentPassports
+      ? Promise.resolve(preloaded.studentPassports)
+      : getPassportsForStudent(student.grade_id, student.track || 'general'),
+    preloaded?.existingCerts
+      ? Promise.resolve(preloaded.existingCerts)
+      : db.select().from(certificates).where(eq(certificates.student_id, studentId)),
+    getActiveBadgesCached(),
     db
       .select({ badge_id: studentBadges.badge_id })
       .from(studentBadges)
       .where(eq(studentBadges.student_id, studentId)),
-    getSettings(),
+    preloaded?.settings ? Promise.resolve(preloaded.settings) : getSettings(),
   ]);
 
   const completedStoriesCount = completedRow?.c ?? 0;
@@ -195,10 +274,10 @@ export async function checkAndAwardAchievements(studentId: number): Promise<{
   const maxSummaryScore = maxScoreRow?.m ?? 0;
 
   const passportIds = studentPassports.map((p) => p.id);
-  const pubMap = new Map<number, number>();
-  const doneMap = new Map<number, number>();
+  const pubMap = preloaded?.pubMap ?? new Map<number, number>();
+  const doneMap = preloaded?.doneMap ?? new Map<number, number>();
 
-  if (passportIds.length > 0) {
+  if (passportIds.length > 0 && (!preloaded?.pubMap || !preloaded?.doneMap)) {
     const [pubCounts, doneCounts] = await Promise.all([
       db
         .select({ passport_id: stories.passport_id, c: sql<number>`count(*)::int` })
@@ -257,7 +336,9 @@ export async function checkAndAwardAchievements(studentId: number): Promise<{
             });
           }
           newCertificates.push(`شهادة شكر وتقدير — ${p.title}`);
-          await awardPoints(studentId, settings.points_config.passportComplete || 100, 3);
+          const pts = settings.points_config.passportComplete || 100;
+          awardedPointsDelta += pts;
+          awardedStarsDelta += 3;
         }
       }
     }
@@ -291,11 +372,13 @@ export async function checkAndAwardAchievements(studentId: number): Promise<{
         });
       }
       newCertificates.push('شهادة الإنجاز لجميع الجوازات الخمسة');
-      await awardPoints(studentId, 250, 5);
+      awardedPointsDelta += 250;
+      awardedStarsDelta += 5;
     }
   }
 
   const ownedBadgeIds = new Set(existingBadgeRows.map((b) => b.badge_id));
+  const newlyEarnedBadges: typeof activeBadges = [];
   for (const b of activeBadges) {
     let earned = false;
     if (b.criteria_type === 'stories_completed' && completedStoriesCount >= b.criteria_value) earned = true;
@@ -305,16 +388,25 @@ export async function checkAndAwardAchievements(studentId: number): Promise<{
     if (b.criteria_type === 'high_summary_score' && maxSummaryScore >= b.criteria_value) earned = true;
 
     if (earned && !ownedBadgeIds.has(b.id)) {
-      await db
-        .insert(studentBadges)
-        .values({ student_id: studentId, badge_id: b.id })
-        .onConflictDoNothing();
-      await awardPoints(studentId, b.points_reward || 25, 1);
+      newlyEarnedBadges.push(b);
       newBadges.push(b.title);
+      awardedPointsDelta += b.points_reward || 25;
+      awardedStarsDelta += 1;
     }
   }
 
-  return { newBadges, newCertificates, issuedCertificates };
+  if (newlyEarnedBadges.length > 0) {
+    await db
+      .insert(studentBadges)
+      .values(newlyEarnedBadges.map((b) => ({ student_id: studentId, badge_id: b.id })))
+      .onConflictDoNothing();
+  }
+
+  if (awardedPointsDelta > 0 || awardedStarsDelta > 0) {
+    await awardPoints(studentId, awardedPointsDelta, awardedStarsDelta);
+  }
+
+  return { newBadges, newCertificates, issuedCertificates, awardedPointsDelta, awardedStarsDelta };
 }
 
 export function getRubricMaxTotal(rubric: RubricCriterion[]): number {

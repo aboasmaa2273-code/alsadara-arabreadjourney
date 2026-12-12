@@ -27,6 +27,13 @@ export function verifySecret(secret: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(keyBuf, derivedBuf);
 }
 
+const SESSION_CACHE_TTL_MS = 30_000;
+const SESSION_CACHE_MAX = 500;
+const sessionCache = new Map<
+  string,
+  { user: SessionUser; expiresAtMs: number; cachedAt: number }
+>();
+
 export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
@@ -34,7 +41,8 @@ export function hashToken(token: string): string {
 export async function createSession(user: SessionUser): Promise<string> {
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(rawToken);
-  const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 12).toISOString();
+  const expiresAtMs = Date.now() + 1000 * 60 * 60 * 12;
+  const expiresAt = new Date(expiresAtMs).toISOString();
 
   await db.insert(sessions).values({
     token_hash: tokenHash,
@@ -47,11 +55,22 @@ export async function createSession(user: SessionUser): Promise<string> {
     expires_at: expiresAt,
   });
 
+  if (sessionCache.size >= SESSION_CACHE_MAX) {
+    const oldestKey = sessionCache.keys().next().value;
+    if (oldestKey) sessionCache.delete(oldestKey);
+  }
+  sessionCache.set(tokenHash, {
+    user,
+    expiresAtMs,
+    cachedAt: Date.now(),
+  });
+
   return rawToken;
 }
 
 export async function revokeSession(token: string): Promise<void> {
   const tokenHash = hashToken(token);
+  sessionCache.delete(tokenHash);
   await db.delete(sessions).where(eq(sessions.token_hash, tokenHash));
 }
 
@@ -64,6 +83,16 @@ export async function getSessionFromHeader(
   if (!token) return null;
 
   const tokenHash = hashToken(token);
+  const now = Date.now();
+  const cached = sessionCache.get(tokenHash);
+  if (cached && now - cached.cachedAt < SESSION_CACHE_TTL_MS) {
+    if (cached.expiresAtMs < now) {
+      sessionCache.delete(tokenHash);
+    } else {
+      return { token, user: cached.user };
+    }
+  }
+
   const rows = await db
     .select({
       role: sessions.role,
@@ -81,24 +110,38 @@ export async function getSessionFromHeader(
     .limit(1);
 
   const row = rows[0];
-  if (!row) return null;
-  if (new Date(row.expires_at).getTime() < Date.now()) {
+  if (!row) {
+    sessionCache.delete(tokenHash);
+    return null;
+  }
+  const expiresAtMs = new Date(row.expires_at).getTime();
+  if (expiresAtMs < now) {
+    sessionCache.delete(tokenHash);
     await db.delete(sessions).where(eq(sessions.token_hash, tokenHash));
     return null;
   }
 
-  return {
-    token,
-    user: {
-      role: row.role as UserRole,
-      userId: row.user_id,
-      name: row.user_name,
-      gradeId: row.grade_id ?? undefined,
-      gradeName: row.grade_name ?? undefined,
-      section: row.section ?? undefined,
-      canEditContent: Boolean(row.can_edit_content),
-    },
+  const user: SessionUser = {
+    role: row.role as UserRole,
+    userId: row.user_id,
+    name: row.user_name,
+    gradeId: row.grade_id ?? undefined,
+    gradeName: row.grade_name ?? undefined,
+    section: row.section ?? undefined,
+    canEditContent: Boolean(row.can_edit_content),
   };
+
+  if (sessionCache.size >= SESSION_CACHE_MAX) {
+    const oldestKey = sessionCache.keys().next().value;
+    if (oldestKey) sessionCache.delete(oldestKey);
+  }
+  sessionCache.set(tokenHash, {
+    user,
+    expiresAtMs,
+    cachedAt: now,
+  });
+
+  return { token, user };
 }
 
 export function requireAuth(roles?: UserRole[]) {

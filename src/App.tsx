@@ -6,7 +6,7 @@ import { Navbar, type AppView } from './components/Navbar';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ShareModal } from './components/ShareModal';
 import { StudentDashboard } from './components/StudentDashboard';
-import { apiFetch, setAuthToken } from './lib/api';
+import { apiFetch, invalidateApiCache, setAuthToken } from './lib/api';
 import type { Badge, Grade, Passport, PlatformSettings, SessionUser } from './types';
 
 const AdminDashboard = lazy(() =>
@@ -107,6 +107,12 @@ export default function App() {
   useEffect(() => {
     loadPublic();
   }, [loadPublic]);
+
+  useEffect(() => {
+    if (view === 'student_journey' || view === 'student_passport') {
+      import('./components/StoryWorkspace').catch(() => {});
+    }
+  }, [view]);
 
   const handleOpenPortal = (portal: EntryPortal = 'student') => {
     setAuthInitialPortal(portal);
@@ -409,6 +415,7 @@ export default function App() {
                 setView('student_story');
               }}
               onPassportsChanged={() => {
+                invalidateApiCache('/api/student/');
                 setJourneyRefreshKey((k) => k + 1);
                 loadPublic();
               }}
@@ -420,11 +427,12 @@ export default function App() {
             user?.role === 'admin' ||
             user?.role === 'teacher' ||
             user?.role === 'leadership') &&
-          selectedStoryId && (
+           selectedStoryId && (
           <Suspense
             fallback={
-              <div className="max-w-4xl mx-auto px-4 py-16 text-center text-sm text-slate-600">
-                جاري فتح مساحة القصة...
+              <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-5 animate-pulse">
+                <div className="h-16 bg-white border border-slate-200 rounded-2xl" />
+                <div className="h-96 bg-white border border-slate-200 rounded-2xl" />
               </div>
             }
           >
@@ -436,14 +444,13 @@ export default function App() {
               onBackToPassport={(pid) => {
                 setSelectedPassportId(pid);
                 setView('student_passport');
-                setJourneyRefreshKey((k) => k + 1);
               }}
               onOpenStory={(sid) => {
                 setSelectedStoryId(sid);
               }}
               onRefreshJourney={() => {
+                invalidateApiCache('/api/student/');
                 setJourneyRefreshKey((k) => k + 1);
-                loadPublic();
               }}
             />
           </Suspense>

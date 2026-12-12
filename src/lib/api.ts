@@ -1,11 +1,42 @@
 let memoryAuthToken: string | null = null;
 
+interface ClientCacheEntry {
+  data: unknown;
+  cachedAt: number;
+  tokenKey: string;
+}
+
+const clientGetCache = new Map<string, ClientCacheEntry>();
+const inFlightGets = new Map<string, Promise<unknown>>();
+const DEFAULT_CACHE_TTL_MS = 25_000;
+
+function cacheKeyFor(url: string): string {
+  return `${memoryAuthToken ? 'auth' : 'anon'}::${url}`;
+}
+
 export function setAuthToken(token: string | null): void {
+  if (memoryAuthToken !== token) {
+    clientGetCache.clear();
+    inFlightGets.clear();
+  }
   memoryAuthToken = token;
 }
 
 export function getAuthToken(): string | null {
   return memoryAuthToken;
+}
+
+export function invalidateApiCache(prefix?: string): void {
+  if (!prefix) {
+    clientGetCache.clear();
+    return;
+  }
+  for (const key of clientGetCache.keys()) {
+    const [, url = ''] = key.split('::');
+    if (url.startsWith(prefix)) {
+      clientGetCache.delete(key);
+    }
+  }
 }
 
 export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -20,49 +51,103 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   const method = (options.method || 'GET').toUpperCase();
   const maxAttempts = method === 'GET' ? 2 : 1;
 
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 15000);
-    try {
-      const res = await fetch(url, { ...options, headers, signal: controller.signal });
-      window.clearTimeout(timer);
-      const text = await res.text();
-      let data: unknown = {};
-      let parseFailed = false;
+  const exec = async (): Promise<T> => {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 15000);
       try {
-        data = text ? JSON.parse(text) : {};
-      } catch {
-        parseFailed = true;
-        data = { error: 'استجابة غير متوقعة من الخادم.' };
-      }
+        const res = await fetch(url, { ...options, headers, signal: controller.signal });
+        window.clearTimeout(timer);
+        const text = await res.text();
+        let data: unknown = {};
+        let parseFailed = false;
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch {
+          parseFailed = true;
+          data = { error: 'استجابة غير متوقعة من الخادم.' };
+        }
 
-      if (!res.ok) {
-        const errObj = data as { error?: string };
-        throw new Error(errObj.error || `حدث خطأ غير متوقع (${res.status})`);
-      }
+        if (!res.ok) {
+          const errObj = data as { error?: string };
+          throw new Error(errObj.error || `حدث خطأ غير متوقع (${res.status})`);
+        }
 
-      if (parseFailed) {
-        throw new Error('استجابة غير متوقعة من الخادم.');
-      }
+        if (parseFailed) {
+          throw new Error('استجابة غير متوقعة من الخادم.');
+        }
 
-      return data as T;
-    } catch (err) {
-      window.clearTimeout(timer);
-      lastError = err;
-      const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      if (attempt < maxAttempts && (isAbort || err instanceof TypeError)) {
-        await new Promise((r) => setTimeout(r, 400));
-        continue;
+        if (method === 'GET') {
+          const tokenKey = memoryAuthToken || '';
+          clientGetCache.set(cacheKeyFor(url), { data, cachedAt: Date.now(), tokenKey });
+        }
+
+        return data as T;
+      } catch (err) {
+        window.clearTimeout(timer);
+        lastError = err;
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        if (attempt < maxAttempts && (isAbort || err instanceof TypeError)) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        if (isAbort) {
+          throw new Error('استغرق الاتصال بالشبكة وقتًا طويلًا؛ يرجى المحاولة مرة أخرى.');
+        }
+        throw err;
       }
-      if (isAbort) {
-        throw new Error('استغرق الاتصال بالشبكة وقتًا طويلًا؛ يرجى المحاولة مرة أخرى.');
-      }
-      throw err;
     }
+    throw lastError instanceof Error ? lastError : new Error('تعذر الاتصال بالخادم.');
+  };
+
+  if (method === 'GET' && !options.signal) {
+    const key = cacheKeyFor(url);
+    const existing = inFlightGets.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+    const promise = exec().finally(() => {
+      inFlightGets.delete(key);
+    });
+    inFlightGets.set(key, promise);
+    return promise;
   }
 
-  throw lastError instanceof Error ? lastError : new Error('تعذر الاتصال بالخادم.');
+  return exec();
+}
+
+export function getCachedApiResponse<T>(url: string, maxAgeMs = DEFAULT_CACHE_TTL_MS): T | null {
+  const entry = clientGetCache.get(cacheKeyFor(url));
+  if (!entry) return null;
+  if (entry.tokenKey !== (memoryAuthToken || '')) return null;
+  if (Date.now() - entry.cachedAt > maxAgeMs) return null;
+  return entry.data as T;
+}
+
+export async function apiFetchCached<T>(
+  url: string,
+  options?: {
+    ttlMs?: number;
+    onFreshData?: (data: T) => void;
+  }
+): Promise<T> {
+  const ttlMs = options?.ttlMs ?? DEFAULT_CACHE_TTL_MS;
+  const cached = getCachedApiResponse<T>(url, ttlMs);
+  if (cached) {
+    if (options?.onFreshData) {
+      apiFetch<T>(url)
+        .then((fresh) => {
+          options.onFreshData?.(fresh);
+        })
+        .catch(() => {});
+    }
+    return cached;
+  }
+  return apiFetch<T>(url);
+}
+
+export function prefetchApi(url: string, ttlMs = DEFAULT_CACHE_TTL_MS): void {
+  if (getCachedApiResponse(url, ttlMs)) return;
+  apiFetch(url).catch(() => {});
 }
 
 export function downloadCsv(filename: string, headers: string[], rows: (string | number)[][]): void {

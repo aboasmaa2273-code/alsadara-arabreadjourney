@@ -5,6 +5,7 @@ import {
   Bookmark,
   BookOpen,
   CheckCircle2,
+  Clock,
   ExternalLink,
   FileText,
   Globe,
@@ -21,7 +22,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { apiFetch, QUESTION_TYPE_LABELS } from '../lib/api';
+import { apiFetch, apiFetchCached, invalidateApiCache, prefetchApi, QUESTION_TYPE_LABELS } from '../lib/api';
 import { CertificateModal, type CertificateHolderInfo } from './CertificateCard';
 import type {
   Certificate,
@@ -54,6 +55,23 @@ interface AnswerFeedbackState {
 }
 
 type Stage = 'read' | 'questions' | 'summary';
+
+function formatClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatArabicDuration(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins === 0) return `${secs} ثانية`;
+  if (secs === 0) return mins === 1 ? 'دقيقة واحدة' : mins === 2 ? 'دقيقتين' : `${mins} دقائق`;
+  const minText = mins === 1 ? 'دقيقة' : mins === 2 ? 'دقيقتين' : `${mins} دقائق`;
+  return `${minText} و${secs} ثانية`;
+}
 
 export function StoryWorkspace({
   storyId,
@@ -113,9 +131,24 @@ export function StoryWorkspace({
   const [modalCerts, setModalCerts] = useState<Certificate[] | null>(null);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
+  // Reading integrity & timer state (shared across real student & preview simulation)
+  const [pdfPageCount, setPdfPageCount] = useState<number | null>(null);
+  const [requiredReadingSeconds, setRequiredReadingSeconds] = useState<number>(60);
+  const [elapsedReadingSeconds, setElapsedReadingSeconds] = useState<number>(0);
+  const [visitedParagraphs, setVisitedParagraphs] = useState<number[]>([0]);
+  const [listenedToEnd, setListenedToEnd] = useState(false);
+  const [scrollReachedBottom, setScrollReachedBottom] = useState(false);
+  const [previewReadDone, setPreviewReadDone] = useState(false);
+
   const autoSaveTimer = useRef<number | null>(null);
+  const progressSaveTimer = useRef<number | null>(null);
+  const readingTimerAnchorMs = useRef<number>(Date.now());
+  const lastTimerSyncSecRef = useRef<number>(0);
+  const speechAutoPlayRef = useRef<boolean>(false);
+  const scrollBottomRef = useRef<HTMLDivElement | null>(null);
 
   const stopSpeech = () => {
+    speechAutoPlayRef.current = false;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -124,6 +157,13 @@ export function StoryWorkspace({
 
   useEffect(() => {
     return () => {
+      if (progressSaveTimer.current) {
+        window.clearTimeout(progressSaveTimer.current);
+      }
+      if (autoSaveTimer.current) {
+        window.clearTimeout(autoSaveTimer.current);
+      }
+      speechAutoPlayRef.current = false;
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -132,7 +172,7 @@ export function StoryWorkspace({
 
   useEffect(() => {
     stopSpeech();
-  }, [stage, currentParagraph, storyId]);
+  }, [stage, storyId]);
 
   useEffect(() => {
     let active = true;
@@ -141,7 +181,7 @@ export function StoryWorkspace({
     setAchievementBanner(null);
     setModalCerts(null);
 
-    apiFetch<{
+    type StoryPayload = {
       story: Story;
       passport: Passport;
       questions: Question[];
@@ -151,29 +191,43 @@ export function StoryWorkspace({
       nextStory: { id: number; title: string; slot_number: number } | null;
       rubric: RubricCriterion[];
       summaryRules: SummaryRules;
+      readingConfig?: {
+        pdfPageCount: number | null;
+        requiredReadingSeconds: number;
+      };
       studentMeta?: CertificateHolderInfo & { default_school_name?: string };
-    }>(`/api/student/stories/${storyId}`)
-      .then((data) => {
-        if (!active) return;
-        setStory(data.story);
-        setPassport(data.passport);
-        setQuestions(data.questions);
-        setProgress(data.progress);
-        setSummary(data.summary);
-        setNextStory(data.nextStory);
-        setRubric(data.rubric);
-        setSummaryRules(data.summaryRules);
-        if (data.studentMeta) {
-          const metaObj = {
-            ...data.studentMeta,
-            school_name: data.studentMeta.school_name || data.studentMeta.default_school_name,
-          } as CertificateHolderInfo & { track?: 'general' | 'hemam' };
-          setStudentMeta(metaObj);
-          if (metaObj.track === 'hemam') {
-            setFontSize(22);
-          }
-        }
+    };
 
+    const applyStoryData = (data: StoryPayload, isBackgroundRefresh = false) => {
+      if (!active) return;
+      setStory(data.story);
+      setPassport(data.passport);
+      setQuestions(data.questions);
+      if (!isBackgroundRefresh) {
+        setProgress(data.progress);
+      }
+      setSummary(data.summary);
+      setNextStory(data.nextStory);
+      setRubric(data.rubric);
+      setSummaryRules(data.summaryRules);
+
+      const pageCnt = data.readingConfig?.pdfPageCount ?? null;
+      const reqSecs = Math.max(8, Number(data.readingConfig?.requiredReadingSeconds || 45));
+      setPdfPageCount(pageCnt);
+      setRequiredReadingSeconds(reqSecs);
+
+      if (data.studentMeta) {
+        const metaObj = {
+          ...data.studentMeta,
+          school_name: data.studentMeta.school_name || data.studentMeta.default_school_name,
+        } as CertificateHolderInfo & { track?: 'general' | 'hemam' };
+        setStudentMeta(metaObj);
+        if (metaObj.track === 'hemam') {
+          setFontSize(22);
+        }
+      }
+
+      if (!isBackgroundRefresh) {
         const ansMap: Record<number, AnswerFeedbackState> = {};
         const drafts: Record<number, string> = {};
         for (const a of data.answers) {
@@ -183,8 +237,31 @@ export function StoryWorkspace({
         setAnswers(ansMap);
         setDraftAnswers(drafts);
 
-        setCurrentParagraph(data.progress?.current_paragraph || 0);
+        const initialPara = data.progress?.current_paragraph || 0;
+        const maxReachedSaved = data.progress?.max_paragraph_reached || 0;
+        setCurrentParagraph(initialPara);
         setSummaryText(data.summary?.content || '');
+
+        const initialVisited: number[] = [];
+        const totalP = Math.max(1, (data.story.paragraphs || []).length);
+        for (let i = 0; i <= Math.min(totalP - 1, Math.max(0, maxReachedSaved)); i++) {
+          initialVisited.push(i);
+        }
+        setVisitedParagraphs(initialVisited.length > 0 ? initialVisited : [0]);
+        setListenedToEnd(Boolean(data.progress?.reading_completed_at));
+        setScrollReachedBottom(Boolean(data.progress?.reading_completed_at));
+        setPreviewReadDone(false);
+
+        const alreadyCompleted = Boolean(data.progress?.reading_completed_at);
+        const restoredElapsed = alreadyCompleted
+          ? reqSecs
+          : Math.min(
+              Math.max(0, reqSecs - 1),
+              Math.floor(((data.progress?.read_percent || 0) / 100) * reqSecs)
+            );
+        setElapsedReadingSeconds(restoredElapsed);
+        readingTimerAnchorMs.current = Date.now() - restoredElapsed * 1000;
+        lastTimerSyncSecRef.current = restoredElapsed;
 
         if (data.summary?.status === 'revision_requested') {
           setStage('summary');
@@ -195,7 +272,18 @@ export function StoryWorkspace({
         } else {
           setStage('read');
         }
-      })
+      }
+
+      if (data.nextStory?.id) {
+        prefetchApi(`/api/student/stories/${data.nextStory.id}`);
+      }
+    };
+
+    apiFetchCached<StoryPayload>(`/api/student/stories/${storyId}`, {
+      ttlMs: 15_000,
+      onFreshData: (fresh) => applyStoryData(fresh, true),
+    })
+      .then((data) => applyStoryData(data, false))
       .catch((err) => {
         if (active) setError(err instanceof Error ? err.message : 'تعذر تحميل القصة.');
       })
@@ -210,16 +298,111 @@ export function StoryWorkspace({
 
   const paragraphs = story?.paragraphs || [];
   const totalParagraphs = Math.max(1, paragraphs.length);
+  const isPdfStory = story?.story_mode === 'pdf' && Boolean(story.pdf_url);
+  const isInteractiveLinkStory = story?.story_mode === 'interactive_link' && Boolean(story.interactive_url);
+  const isExternalMediaStory = isPdfStory || isInteractiveLinkStory;
+  const readDoneState = isPreviewMode ? previewReadDone : Boolean(progress?.reading_completed_at);
 
-  const saveReadingProgress = async (targetParagraph: number, markCompleted = false) => {
+  // Wall-clock reading timer (works even when opening PDF / external link in another tab)
+  useEffect(() => {
+    if (loading || !story || stage !== 'read' || readDoneState) return;
+    readingTimerAnchorMs.current = Date.now() - elapsedReadingSeconds * 1000;
+    const interval = window.setInterval(() => {
+      const nextElapsed = Math.max(0, Math.floor((Date.now() - readingTimerAnchorMs.current) / 1000));
+      setElapsedReadingSeconds(nextElapsed);
+
+      if (
+        !isPreviewMode &&
+        isExternalMediaStory &&
+        nextElapsed - lastTimerSyncSecRef.current >= 15
+      ) {
+        lastTimerSyncSecRef.current = nextElapsed;
+        apiFetch<{ progress: StudentStoryProgress }>(
+          `/api/student/stories/${story.id}/reading-progress`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              currentParagraph: 0,
+              markCompleted: false,
+              elapsedSeconds: nextElapsed,
+            }),
+          }
+        )
+          .then((res) => {
+            if (res?.progress) setProgress(res.progress);
+          })
+          .catch(() => {});
+      }
+    }, 1000);
+
+    return () => window.clearInterval(interval);
+  }, [loading, story?.id, stage, readDoneState, isPreviewMode, isExternalMediaStory]);
+
+  // Detect scrolling to the bottom in full-text scroll mode
+  useEffect(() => {
+    if (viewMode !== 'scroll' || isExternalMediaStory || stage !== 'read' || scrollReachedBottom) return;
+    const el = scrollBottomRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setScrollReachedBottom(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setScrollReachedBottom(true);
+        }
+      },
+      { threshold: 0.2 }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [viewMode, isExternalMediaStory, stage, scrollReachedBottom, story?.id]);
+
+  const saveReadingProgress = async (
+    targetParagraph: number,
+    markCompleted = false,
+    options?: { stayOnReadStage?: boolean; elapsedOverride?: number }
+  ) => {
     if (!story) return;
+    const effectiveElapsed = Math.max(
+      elapsedReadingSeconds,
+      options?.elapsedOverride ?? 0,
+      Math.floor((Date.now() - readingTimerAnchorMs.current) / 1000)
+    );
+
     if (isPreviewMode) {
       if (markCompleted) {
-        setStage('questions');
+        setPreviewReadDone(true);
+        setProgress((prev) => ({
+          id: prev?.id || 0,
+          student_id: prev?.student_id || 0,
+          story_id: story.id,
+          status: 'read_completed',
+          current_paragraph: targetParagraph,
+          max_paragraph_reached: Math.max(prev?.max_paragraph_reached || 0, targetParagraph),
+          read_percent: 100,
+          reading_completed_at: new Date().toISOString(),
+          questions_score: prev?.questions_score || 0,
+          questions_total: prev?.questions_total || 0,
+          questions_completed_at: prev?.questions_completed_at || null,
+          is_favorite: prev?.is_favorite || false,
+          updated_at: new Date().toISOString(),
+        }));
+        if (!options?.stayOnReadStage) {
+          setStage('questions');
+        }
       }
       return;
     }
-    setSavingProgress(true);
+
+    if (markCompleted) {
+      if (progressSaveTimer.current) {
+        window.clearTimeout(progressSaveTimer.current);
+        progressSaveTimer.current = null;
+      }
+      setSavingProgress(true);
+      setError('');
+    }
     try {
       const res = await apiFetch<{
         progress: StudentStoryProgress;
@@ -227,37 +410,84 @@ export function StoryWorkspace({
         awardedNow: boolean;
       }>(`/api/student/stories/${story.id}/reading-progress`, {
         method: 'POST',
-        body: JSON.stringify({ currentParagraph: targetParagraph, markCompleted }),
+        body: JSON.stringify({
+          currentParagraph: targetParagraph,
+          markCompleted,
+          elapsedSeconds: effectiveElapsed,
+        }),
       });
       setProgress(res.progress);
+      invalidateApiCache(`/api/student/stories/${story.id}`);
       if (markCompleted && res.reachedEnd) {
         onRefreshJourney();
-        setStage('questions');
+        if (!options?.stayOnReadStage) {
+          setStage('questions');
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر حفظ تقدم القراءة.');
+      if (markCompleted) {
+        setError(err instanceof Error ? err.message : 'تعذر حفظ تقدم القراءة.');
+      }
     } finally {
-      setSavingProgress(false);
+      if (markCompleted) {
+        setSavingProgress(false);
+      }
     }
   };
 
-  const handleParagraphChange = (nextIdx: number) => {
+  const handleParagraphChange = (nextIdx: number, fromSpeech = false) => {
+    if (!fromSpeech && isSpeaking) {
+      stopSpeech();
+    }
     const bounded = Math.min(Math.max(0, nextIdx), totalParagraphs - 1);
     setCurrentParagraph(bounded);
-    saveReadingProgress(bounded, false);
+    setVisitedParagraphs((prev) => (prev.includes(bounded) ? prev : [...prev, bounded]));
+    setProgress((prev) => {
+      const nextMax = Math.max(prev?.max_paragraph_reached || 0, bounded);
+      const nextPercent =
+        totalParagraphs === 1
+          ? Math.max(prev?.read_percent || 0, 20)
+          : Math.min(95, Math.round((nextMax / (totalParagraphs - 1)) * 90));
+      if (!prev) {
+        return {
+          id: 0,
+          student_id: 0,
+          story_id: storyId,
+          status: 'reading',
+          current_paragraph: bounded,
+          max_paragraph_reached: nextMax,
+          read_percent: nextPercent,
+          reading_completed_at: null,
+          questions_score: 0,
+          questions_total: 0,
+          questions_completed_at: null,
+          is_favorite: false,
+          updated_at: new Date().toISOString(),
+        };
+      }
+      return {
+        ...prev,
+        current_paragraph: bounded,
+        max_paragraph_reached: nextMax,
+        read_percent: prev.reading_completed_at ? 100 : Math.max(prev.read_percent || 0, nextPercent),
+      };
+    });
+    if (isPreviewMode) return;
+    if (progressSaveTimer.current) window.clearTimeout(progressSaveTimer.current);
+    progressSaveTimer.current = window.setTimeout(() => {
+      void saveReadingProgress(bounded, false);
+    }, 450);
   };
 
   const canUseSpeech = typeof window !== 'undefined' && 'speechSynthesis' in window;
 
-  const handleToggleSpeech = () => {
+  const speakParagraphAt = (idx: number, mode: 'paged' | 'scroll') => {
     if (!canUseSpeech) return;
-    if (isSpeaking) {
+    const textToRead = mode === 'paged' ? paragraphs[idx] || '' : paragraphs.join(' ');
+    if (!textToRead.trim()) {
       stopSpeech();
       return;
     }
-    const textToRead =
-      viewMode === 'paged' ? paragraphs[currentParagraph] || '' : paragraphs.join(' ');
-    if (!textToRead.trim()) return;
 
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(textToRead);
@@ -266,10 +496,40 @@ export function StoryWorkspace({
     const voices = window.speechSynthesis.getVoices();
     const arVoice = voices.find((v) => v.lang.toLowerCase().startsWith('ar'));
     if (arVoice) utterance.voice = arVoice;
-    utterance.onend = () => setIsSpeaking(false);
-    utterance.onerror = () => setIsSpeaking(false);
+
+    utterance.onend = () => {
+      if (!speechAutoPlayRef.current) return;
+      if (mode === 'paged' && idx < totalParagraphs - 1) {
+        const nextIdx = idx + 1;
+        handleParagraphChange(nextIdx, true);
+        speakParagraphAt(nextIdx, 'paged');
+      } else {
+        speechAutoPlayRef.current = false;
+        setIsSpeaking(false);
+        setListenedToEnd(true);
+        setScrollReachedBottom(true);
+        if (!isExternalMediaStory) {
+          void saveReadingProgress(totalParagraphs - 1, true, { stayOnReadStage: true });
+        }
+      }
+    };
+    utterance.onerror = () => {
+      speechAutoPlayRef.current = false;
+      setIsSpeaking(false);
+    };
     setIsSpeaking(true);
     window.speechSynthesis.speak(utterance);
+  };
+
+  const handleToggleSpeech = () => {
+    if (!canUseSpeech) return;
+    if (isSpeaking) {
+      stopSpeech();
+      return;
+    }
+    speechAutoPlayRef.current = true;
+    const activeMode: 'paged' | 'scroll' = isExternalMediaStory ? 'scroll' : viewMode;
+    speakParagraphAt(currentParagraph, activeMode);
   };
 
   const handleAnswerSubmit = async (qId: number) => {
@@ -474,8 +734,20 @@ export function StoryWorkspace({
 
   if (loading) {
     return (
-      <div className="max-w-5xl mx-auto px-4 py-16 text-center text-sm text-slate-500">
-        جاري تجهيز واجهة القصة والتحدي...
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6 animate-pulse">
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 h-16 flex items-center justify-between">
+          <div className="h-5 w-48 bg-slate-200 rounded" />
+          <div className="h-8 w-64 bg-slate-100 rounded-xl" />
+        </div>
+        <div className="bg-white border border-slate-200 rounded-2xl p-8 space-y-4">
+          <div className="h-6 w-2/3 bg-slate-200 rounded" />
+          <div className="h-4 w-1/3 bg-slate-100 rounded" />
+          <div className="space-y-2.5 pt-4">
+            <div className="h-4 w-full bg-slate-100 rounded" />
+            <div className="h-4 w-11/12 bg-slate-100 rounded" />
+            <div className="h-4 w-4/5 bg-slate-100 rounded" />
+          </div>
+        </div>
       </div>
     );
   }
@@ -495,32 +767,58 @@ export function StoryWorkspace({
     );
   }
 
-  const readDone = Boolean(isPreviewMode) || Boolean(progress?.reading_completed_at);
+  const readDone = readDoneState;
   const allQuestionsAnswered =
-    Boolean(isPreviewMode) || questions.length === 0 || Object.keys(answers).length >= questions.length;
-  const isPdfStory = story.story_mode === 'pdf' && Boolean(story.pdf_url);
-  const isInteractiveLinkStory = story.story_mode === 'interactive_link' && Boolean(story.interactive_url);
-  const isExternalMediaStory = isPdfStory || isInteractiveLinkStory;
+    questions.length === 0 || Object.keys(answers).length >= questions.length;
   const hasTextParagraphs = paragraphs.some((p) => p.trim().length > 0);
   const maxReached = Math.max(progress?.max_paragraph_reached || 0, currentParagraph);
-  const readPercent = isExternalMediaStory
-    ? 100
-    : Math.min(100, Math.round(((maxReached + 1) / totalParagraphs) * 100));
-  const reachedFinalParagraph = isExternalMediaStory || maxReached >= totalParagraphs - 1 || viewMode === 'scroll';
+  const visitedSet = new Set(visitedParagraphs);
+  const remainingExternalSeconds = Math.max(0, requiredReadingSeconds - elapsedReadingSeconds);
+  const singleOrScrollMinSeconds = Math.max(8, Math.min(requiredReadingSeconds, 18));
+  const scrollTimerSatisfied = elapsedReadingSeconds >= singleOrScrollMinSeconds;
 
-  const encouragingPrompt = isExternalMediaStory
-    ? readDone
-      ? 'أحسنت! أتممت مطالعة القصة وأنت مستعد للتحدي الفكري.'
-      : isPdfStory
-      ? 'اقرأ ملف القصة (PDF) ثم اضغط «أتممت القراءة — انتقل للأسئلة».'
-      : 'تصفّح القصة التفاعلية ثم اضغط «أتممت القراءة — انتقل للأسئلة».'
-    : readPercent >= 95
-    ? 'أحسنت! وصلت إلى نهاية القصة وأنت مستعد للتحدي الفكري.'
+  const reachedFinalParagraph = isExternalMediaStory
+    ? readDone || remainingExternalSeconds === 0
+    : readDone ||
+      listenedToEnd ||
+      (totalParagraphs === 1
+        ? scrollTimerSatisfied
+        : viewMode === 'paged'
+        ? maxReached >= totalParagraphs - 1 && visitedSet.size >= totalParagraphs
+        : scrollReachedBottom && scrollTimerSatisfied);
+
+  const readPercent = readDone
+    ? 100
+    : isExternalMediaStory
+    ? Math.min(99, Math.round((elapsedReadingSeconds / Math.max(1, requiredReadingSeconds)) * 100))
+    : totalParagraphs === 1
+    ? Math.min(95, Math.round((elapsedReadingSeconds / singleOrScrollMinSeconds) * 95))
+    : viewMode === 'scroll'
+    ? Math.min(
+        95,
+        Math.round(
+          ((scrollReachedBottom ? 0.5 : 0.15) +
+            0.5 * Math.min(1, elapsedReadingSeconds / singleOrScrollMinSeconds)) *
+            95
+        )
+      )
+    : Math.min(95, Math.round((maxReached / Math.max(1, totalParagraphs - 1)) * 90));
+
+  const encouragingPrompt = readDone
+    ? 'أحسنت! أتممت مطالعة القصة وأنت مستعد للتحدي الفكري.'
+    : isExternalMediaStory
+    ? remainingExternalSeconds > 0
+      ? isPdfStory
+        ? `طالع صفحات القصة${pdfPageCount ? ` (${pdfPageCount} صفحة)` : ''} بتأنٍّ؛ يُفتح التحدي الفكري خلال ${formatClock(remainingExternalSeconds)}.`
+        : `تصفّح القصة التفاعلية بتأنٍّ؛ يُفتح التحدي الفكري خلال ${formatClock(remainingExternalSeconds)}.`
+      : 'أتممت زمن المطالعة المقدر! اضغط «أتممت القراءة — انتقل للأسئلة» للبدء.'
+    : reachedFinalParagraph
+    ? 'وصلت إلى نهاية القصة — اضغط «أتممت القراءة — انتقل للأسئلة» للبدء في التحدي الفكري.'
     : readPercent >= 60
     ? 'اقتربت من نهاية القصة، واصل القراءة بتركيز!'
-    : readPercent >= 30
-    ? 'لقد تقدمت في القراءة، اكتشف ما تخبئه الفقرات القادمة.'
-    : 'ابدأ رحلتك داخل سطور القصة وتأمل أفكارها.';
+    : readPercent >= 25
+    ? 'لقد تقدمت في القراءة، اكتشف ما تخبئه الصفحات القادمة.'
+    : 'ابدأ رحلتك داخل سطور القصة وتأمل أفكارها عبر تقليب صفحاتها أو الاستماع إليها.';
 
   const readerSurfaceClass =
     readerTheme === 'night'
@@ -604,9 +902,32 @@ export function StoryWorkspace({
         <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">{error}</div>
       )}
 
-      {previewNotice && (
-        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-950">
-          {previewNotice}
+      {isPreviewMode && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+          <span className="font-semibold">
+            {previewNotice ||
+              'وضع معاينة صفحة الطالب: تحاكي المنصة تجربة الطالب الحقيقية خطوة بخطوة ولا يتم حفظ بيانات في قاعدة الطلبة.'}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            {stage !== 'questions' && (
+              <button
+                type="button"
+                onClick={() => setStage('questions')}
+                className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 font-bold text-[11px] text-amber-950 cursor-pointer"
+              >
+                معاينة الأسئلة مباشرة
+              </button>
+            )}
+            {stage !== 'summary' && (
+              <button
+                type="button"
+                onClick={() => setStage('summary')}
+                className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 font-bold text-[11px] text-amber-950 cursor-pointer"
+              >
+                معاينة التلخيص مباشرة
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -781,8 +1102,8 @@ export function StoryWorkspace({
                       <button
                         type="button"
                         onClick={() => {
+                          stopSpeech();
                           setViewMode('scroll');
-                          saveReadingProgress(totalParagraphs - 1, false);
                         }}
                         className={`px-2.5 py-1 rounded-md cursor-pointer ${
                           viewMode === 'scroll' ? 'bg-white text-slate-900 font-semibold' : 'text-slate-600'
@@ -798,15 +1119,17 @@ export function StoryWorkspace({
 
             {/* Progress Bar */}
             <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-emerald-800">{encouragingPrompt}</span>
-                <span className="font-mono-num font-semibold text-slate-700">
-                  {readPercent}% · {savingProgress ? 'جاري الحفظ...' : 'محفوظ'}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className={`font-semibold ${readDone ? 'text-emerald-800' : 'text-slate-700'}`}>
+                  {encouragingPrompt}
+                </span>
+                <span className="font-mono-num font-semibold text-slate-700 shrink-0">
+                  {readPercent}% · {savingProgress ? 'جاري الحفظ...' : isPreviewMode ? 'معاينة' : 'محفوظ'}
                 </span>
               </div>
               <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-emerald-700 transition-all duration-300"
+                  className={`h-full transition-all duration-300 ${readDone ? 'bg-emerald-700' : 'bg-amber-600'}`}
                   style={{ width: `${readPercent}%` }}
                 />
               </div>
@@ -838,11 +1161,23 @@ export function StoryWorkspace({
 
               {isPdfStory ? (
                 <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950">
-                    <span className="font-semibold">
-                      يمكنك قراءة ملف القصة أدناه أو فتحه في نافذة مستقلة عند الحاجة.
-                    </span>
-                    <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-950">
+                    <div className="space-y-1">
+                      <p className="font-semibold">
+                        اقرأ ملف القصة بتأنٍّ لإتقان الإجابة عن الأسئلة والتلخيص؛ تم احتساب الزمن المناسب للمطالعة.
+                      </p>
+                      <p className="text-[11px] font-bold text-rose-800 flex flex-wrap items-center gap-2">
+                        <Clock className="w-3.5 h-3.5 shrink-0" />
+                        {pdfPageCount ? <span>عدد الصفحات: {pdfPageCount} صفحة ·</span> : null}
+                        <span>المدة المقدرة للقراءة: {formatArabicDuration(requiredReadingSeconds)}</span>
+                        {!readDone && remainingExternalSeconds > 0 && (
+                          <span className="font-mono-num px-2 py-0.5 rounded bg-white border border-rose-200">
+                            المتبقي: {formatClock(remainingExternalSeconds)}
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
                       <a
                         href={story.pdf_url}
                         target="_blank"
@@ -879,24 +1214,51 @@ export function StoryWorkspace({
                     </div>
                   )}
 
-                  <div className="pt-4 border-t border-current/10 flex justify-end">
+                  <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-3">
+                    {!readDone && remainingExternalSeconds > 0 ? (
+                      <p className="text-xs text-slate-600 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-amber-700" />
+                        <span>
+                          سيُفتح زر الانتقال للأسئلة تلقائيًا بعد إتمام وقت القراءة المتبقي ({formatClock(remainingExternalSeconds)}).
+                        </span>
+                      </p>
+                    ) : (
+                      <span />
+                    )}
                     <button
                       type="button"
-                      disabled={savingProgress}
+                      disabled={savingProgress || (!readDone && remainingExternalSeconds > 0)}
                       onClick={() => saveReadingProgress(Math.max(0, totalParagraphs - 1), true)}
-                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 cursor-pointer"
+                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      <span>{readDone ? 'الانتقال إلى الأسئلة' : 'أتممت القراءة — انتقل للأسئلة'}</span>
+                      <span>
+                        {readDone
+                          ? 'الانتقال إلى الأسئلة'
+                          : remainingExternalSeconds > 0
+                          ? `انتظر ${formatClock(remainingExternalSeconds)} لإتمام القراءة`
+                          : 'أتممت القراءة — انتقل للأسئلة'}
+                      </span>
                     </button>
                   </div>
                 </div>
               ) : isInteractiveLinkStory ? (
                 <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-950">
-                    <span className="font-semibold">
-                      إذا لم يظهر الموقع التفاعلي داخل الإطار بسبب إعدادات الحماية الخارجية، افتح القصة في نافذة مستقلة ثم عد للإجابة عن الأسئلة.
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-950">
+                    <div className="space-y-1">
+                      <p className="font-semibold">
+                        اقرأ القصة التفاعلية كاملة بتأنٍّ؛ إذا لم يظهر الموقع داخل الإطار افتحه في نافذة مستقلة ثم عد لاستكمال التحدي الفكري.
+                      </p>
+                      <p className="text-[11px] font-bold text-sky-800 flex flex-wrap items-center gap-2">
+                        <Clock className="w-3.5 h-3.5 shrink-0" />
+                        <span>المدة المقدرة للمطالعة: {formatArabicDuration(requiredReadingSeconds)}</span>
+                        {!readDone && remainingExternalSeconds > 0 && (
+                          <span className="font-mono-num px-2 py-0.5 rounded bg-white border border-sky-200">
+                            المتبقي: {formatClock(remainingExternalSeconds)}
+                          </span>
+                        )}
+                      </p>
+                    </div>
                     <a
                       href={story.interactive_url}
                       target="_blank"
@@ -927,15 +1289,31 @@ export function StoryWorkspace({
                     </div>
                   )}
 
-                  <div className="pt-4 border-t border-current/10 flex justify-end">
+                  <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-3">
+                    {!readDone && remainingExternalSeconds > 0 ? (
+                      <p className="text-xs text-slate-600 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-amber-700" />
+                        <span>
+                          سيُفتح زر الانتقال للأسئلة بعد إتمام وقت القراءة المتبقي ({formatClock(remainingExternalSeconds)}).
+                        </span>
+                      </p>
+                    ) : (
+                      <span />
+                    )}
                     <button
                       type="button"
-                      disabled={savingProgress}
+                      disabled={savingProgress || (!readDone && remainingExternalSeconds > 0)}
                       onClick={() => saveReadingProgress(Math.max(0, totalParagraphs - 1), true)}
-                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 cursor-pointer"
+                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      <span>{readDone ? 'الانتقال إلى الأسئلة' : 'أتممت القراءة — انتقل للأسئلة'}</span>
+                      <span>
+                        {readDone
+                          ? 'الانتقال إلى الأسئلة'
+                          : remainingExternalSeconds > 0
+                          ? `انتظر ${formatClock(remainingExternalSeconds)} لإتمام القراءة`
+                          : 'أتممت القراءة — انتقل للأسئلة'}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -971,11 +1349,18 @@ export function StoryWorkspace({
                     ) : (
                       <button
                         type="button"
+                        disabled={savingProgress || !reachedFinalParagraph}
                         onClick={() => saveReadingProgress(totalParagraphs - 1, true)}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 cursor-pointer"
+                        className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>{readDone ? 'الانتقال إلى الأسئلة' : 'أتممت القراءة — انتقل للأسئلة'}</span>
+                        <span>
+                          {readDone
+                            ? 'الانتقال إلى الأسئلة'
+                            : !reachedFinalParagraph && totalParagraphs === 1
+                            ? `تابع القراءة (${formatClock(Math.max(1, singleOrScrollMinSeconds - elapsedReadingSeconds))})`
+                            : 'أتممت القراءة — انتقل للأسئلة'}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -987,12 +1372,20 @@ export function StoryWorkspace({
                       {renderParagraphWithVocab(para)}
                     </p>
                   ))}
-                  <div className="pt-4 border-t border-current/10 flex justify-end">
+                  <div ref={scrollBottomRef} className="h-1" />
+                  <div className="pt-4 border-t border-current/10 flex flex-wrap items-center justify-between gap-3">
+                    {!reachedFinalParagraph ? (
+                      <p className="text-xs opacity-75">
+                        اقرأ القصة حتى نهايتها (أو استمع إليها كاملة) لفتح زر الانتقال للأسئلة.
+                      </p>
+                    ) : (
+                      <span />
+                    )}
                     <button
                       type="button"
-                      disabled={!reachedFinalParagraph}
+                      disabled={savingProgress || !reachedFinalParagraph}
                       onClick={() => saveReadingProgress(totalParagraphs - 1, true)}
-                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 cursor-pointer"
+                      className="inline-flex items-center gap-2 px-6 py-2.5 text-sm font-semibold bg-amber-600 text-white rounded-xl hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <CheckCircle2 className="w-4 h-4" />
                       <span>{readDone ? 'الانتقال إلى الأسئلة' : 'أتممت القراءة — انتقل للأسئلة'}</span>

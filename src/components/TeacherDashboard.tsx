@@ -22,6 +22,8 @@ interface TeacherStudentRow {
   grade_id: number;
   grade_name: string;
   section: string;
+  school_name?: string;
+  is_external?: boolean;
   track?: 'general' | 'hemam';
   is_participant?: boolean;
   stars: number;
@@ -60,6 +62,7 @@ export function TeacherDashboard({
 
   // Students tab state
   const [students, setStudents] = useState<TeacherStudentRow[]>([]);
+  const [filterSchool, setFilterSchool] = useState<'all' | 'sadara' | 'external'>('all');
   const [filterGrade, setFilterGrade] = useState('');
   const [filterSection, setFilterSection] = useState('');
   const [filterParticipant, setFilterParticipant] = useState<'all' | 'participants' | 'non_participants'>('all');
@@ -98,6 +101,7 @@ export function TeacherDashboard({
   const [summaries, setSummaries] = useState<StudentSummary[]>([]);
   const [rubric, setRubric] = useState<RubricCriterion[]>([]);
   const [summaryFilter, setSummaryFilter] = useState<'submitted' | 'evaluated' | 'revision_requested' | 'all'>('submitted');
+  const [summarySchoolFilter, setSummarySchoolFilter] = useState<'all' | 'sadara' | 'external'>('all');
   const [activeSummary, setActiveSummary] = useState<StudentSummary | null>(null);
   const [evalScores, setEvalScores] = useState<Record<string, number>>({});
   const [evalStrengths, setEvalStrengths] = useState('');
@@ -106,6 +110,7 @@ export function TeacherDashboard({
   const [evalSaving, setEvalSaving] = useState(false);
 
   // Reports tab state
+  const [reportSchoolFilter, setReportSchoolFilter] = useState<'all' | 'sadara' | 'external'>('all');
   const [reportGrade, setReportGrade] = useState('');
   const [reportSection, setReportSection] = useState('');
   const [reportParticipantFilter, setReportParticipantFilter] = useState<'all' | 'participants' | 'non_participants'>('all');
@@ -127,6 +132,8 @@ export function TeacherDashboard({
       full_name: string;
       grade_name: string;
       section: string;
+      school_name?: string;
+      is_external?: boolean;
       is_participant?: boolean;
       points: number;
       completedInFilter: number;
@@ -138,6 +145,7 @@ export function TeacherDashboard({
     setError('');
     try {
       const params = new URLSearchParams();
+      if (filterSchool !== 'all') params.set('schoolFilter', filterSchool);
       if (filterGrade) params.set('gradeId', filterGrade);
       if (filterSection) params.set('section', filterSection);
       if (filterParticipant !== 'all') params.set('participantFilter', filterParticipant);
@@ -156,8 +164,11 @@ export function TeacherDashboard({
     setLoading(true);
     setError('');
     try {
+      const params = new URLSearchParams();
+      params.set('status', summaryFilter);
+      if (summarySchoolFilter !== 'all') params.set('schoolFilter', summarySchoolFilter);
       const data = await apiFetch<{ summaries: StudentSummary[]; rubric: RubricCriterion[] }>(
-        `/api/teacher/summaries?status=${summaryFilter}`
+        `/api/teacher/summaries?${params.toString()}`
       );
       setSummaries(data.summaries);
       setRubric(data.rubric);
@@ -173,6 +184,7 @@ export function TeacherDashboard({
     setError('');
     try {
       const params = new URLSearchParams();
+      if (reportSchoolFilter !== 'all') params.set('schoolFilter', reportSchoolFilter);
       if (reportGrade) params.set('gradeId', reportGrade);
       if (reportSection) params.set('section', reportSection);
       if (reportParticipantFilter !== 'all') params.set('participantFilter', reportParticipantFilter);
@@ -192,7 +204,7 @@ export function TeacherDashboard({
     if (tab === 'students') loadStudents();
     if (tab === 'summaries') loadSummaries();
     if (tab === 'reports') loadReports();
-  }, [tab, summaryFilter, filterGrade, filterSection, filterParticipant]);
+  }, [tab, summaryFilter, summarySchoolFilter, filterSchool, filterGrade, filterSection, filterParticipant, reportSchoolFilter]);
 
   const toggleStudentParticipant = async (studentId: number, nextParticipant: boolean) => {
     setSavingParticipantId(studentId);
@@ -393,6 +405,18 @@ export function TeacherDashboard({
                 <Search className="w-4 h-4 text-slate-400 absolute right-3 top-2.5" />
               </div>
               <select
+                aria-label="تصفية حسب المدرسة"
+                value={filterSchool}
+                onChange={(e) =>
+                  setFilterSchool(e.target.value as 'all' | 'sadara' | 'external')
+                }
+                className="px-3 py-2 text-xs font-semibold border border-sky-200 rounded-xl bg-sky-50/70 text-sky-950"
+              >
+                <option value="all">كل المدارس</option>
+                <option value="sadara">مدرسة الصدارة</option>
+                <option value="external">المدارس الأخرى</option>
+              </select>
+              <select
                 aria-label="تصفية حسب الصف"
                 value={filterGrade}
                 onChange={(e) => setFilterGrade(e.target.value)}
@@ -564,6 +588,13 @@ export function TeacherDashboard({
                           </td>
                           <td className="py-3.5 px-4 font-semibold text-slate-900">
                             {st.full_name}
+                            <span
+                              className={`block text-[11px] font-medium ${
+                                st.is_external ? 'text-amber-800' : 'text-emerald-800'
+                              }`}
+                            >
+                              {st.is_external ? st.school_name || 'مدرسة أخرى' : 'مدرسة الصدارة'}
+                            </span>
                             {st.track === 'hemam' && (
                               <span className="block text-[11px] font-semibold text-sky-800">
                                 ركن طلاب الدعم الأكاديمي وأصحاب الهمم
@@ -656,7 +687,10 @@ export function TeacherDashboard({
             <div className="space-y-1.5">
               <h2 className="font-display font-bold text-xl text-slate-900">{studentDetail.student.full_name}</h2>
               <p className="text-xs text-slate-600">
-                {studentDetail.student.grade_name} · الشعبة {studentDetail.student.section}
+                {studentDetail.student.is_external
+                  ? studentDetail.student.school_name || 'مدرسة أخرى'
+                  : 'مدرسة الصدارة'}{' '}
+                · {studentDetail.student.grade_name} · الشعبة {studentDetail.student.section}
                 {studentDetail.student.track === 'hemam' ? ' · ركن طلاب الدعم الأكاديمي وأصحاب الهمم' : ''} · النقاط:{' '}
                 {studentDetail.student.points}
               </p>
@@ -787,6 +821,19 @@ export function TeacherDashboard({
                 </button>
               ))}
             </div>
+
+            <select
+              aria-label="تصفية الملخصات حسب المدرسة"
+              value={summarySchoolFilter}
+              onChange={(e) =>
+                setSummarySchoolFilter(e.target.value as 'all' | 'sadara' | 'external')
+              }
+              className="px-3 py-2 text-xs font-semibold border border-sky-200 rounded-xl bg-sky-50/70 text-sky-950"
+            >
+              <option value="all">كل المدارس</option>
+              <option value="sadara">مدرسة الصدارة</option>
+              <option value="external">المدارس الأخرى</option>
+            </select>
           </div>
 
           {activeSummary ? (
@@ -931,7 +978,8 @@ export function TeacherDashboard({
                   >
                     <div className="space-y-1">
                       <p className="text-xs text-slate-500">
-                        {sm.grade_name} · الشعبة {sm.section} · {sm.passport_title}
+                        {sm.is_external ? sm.school_name || 'مدرسة أخرى' : 'مدرسة الصدارة'} · {sm.grade_name} · الشعبة{' '}
+                        {sm.section} · {sm.passport_title}
                       </p>
                       <h3 className="font-display font-bold text-base text-slate-900">
                         {sm.student_name} — {sm.story_title}
@@ -962,6 +1010,21 @@ export function TeacherDashboard({
       {tab === 'reports' && (
         <div className="space-y-5">
           <div className="no-print bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-end gap-3">
+            <div>
+              <label className="block text-[11px] text-slate-500 mb-1">المدرسة</label>
+              <select
+                aria-label="تصفية التقرير حسب المدرسة"
+                value={reportSchoolFilter}
+                onChange={(e) =>
+                  setReportSchoolFilter(e.target.value as 'all' | 'sadara' | 'external')
+                }
+                className="px-3 py-2 text-xs font-semibold border border-sky-200 rounded-xl bg-sky-50/70 text-sky-950"
+              >
+                <option value="all">كل المدارس</option>
+                <option value="sadara">مدرسة الصدارة</option>
+                <option value="external">المدارس الأخرى</option>
+              </select>
+            </div>
             <div>
               <label className="block text-[11px] text-slate-500 mb-1">الصف</label>
               <select
@@ -1054,9 +1117,10 @@ export function TeacherDashboard({
                   onClick={() =>
                     downloadCsv(
                       'تقرير-تحدي-القراءة.csv',
-                      ['اسم الطالب', 'الصف', 'الشعبة', 'مشارك في المسابقة', 'النقاط', 'القصص المكتملة'],
+                      ['اسم الطالب', 'المدرسة', 'الصف', 'الشعبة', 'مشارك في المسابقة', 'النقاط', 'القصص المكتملة'],
                       reportData.studentRows.map((s) => [
                         s.full_name,
+                        s.is_external ? s.school_name || 'مدرسة أخرى' : 'مدرسة الصدارة',
                         s.grade_name,
                         s.section,
                         s.is_participant ? 'نعم' : 'لا',
